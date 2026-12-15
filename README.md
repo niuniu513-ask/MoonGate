@@ -1,7 +1,6 @@
 # MoonGate · MoonBit365 本地 OpenAI 兼容网关
 
-把本机 MoonBit365 桌面端已登录账号的 DeepSeek 模型额度，封装成本机可调用的 OpenAI 兼容接口，并附带一个零构建、离线可用的本地控制台。
-
+把本机 MoonBit365 桌面端已登录账号的 DeepSeek 模型额度，反代封装成本机可调用的 OpenAI 兼容接口，并附带一个零构建、离线可用的本地控制台。
 > 当前版本：**v2.0.0**。Python 标准库 + `requests`，没有 Node 构建步骤，也不引入额外数据库服务。
 
 ![MoonGate 控制台总览](screenshots/overview-production.png)
