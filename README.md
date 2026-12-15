@@ -1,7 +1,7 @@
 # MoonGate · MoonBit365 本地 OpenAI 兼容网关
 
 把本机 MoonBit365 桌面端已登录账号的 DeepSeek 模型额度，反代封装成本机可调用的 OpenAI 兼容接口，并附带一个零构建、离线可用的本地控制台。
-> 当前版本：**v2.0.0**。Python 标准库 + `requests`，没有 Node 构建步骤，也不引入额外数据库服务。
+> 当前版本：**v2.0.1**。Python 标准库 + `requests`，没有 Node 构建步骤，也不引入额外数据库服务。
 
 ![MoonGate 控制台总览](screenshots/overview-production.png)
 
@@ -62,6 +62,8 @@ Authorization: Bearer sk-mb365-...
 
 `model`、`messages`、`stream`、`tools`、`temperature`、`max_tokens`、`thinking` 等字段转发给 MoonBit365 的 OpenAI 兼容上游；`reasoning_content` 原样透传。流式请求返回标准 `text/event-stream`，逐块转发并在结束时发送 `[DONE]`。上游网络抖动在收到响应头之前对同一账号最多做 3 次短重试，不会把有效登录态误打入冷却。
 
+兼容层会自动吸收新版 OpenAI 客户端的两个差异：移除上游不识别的可选字段 `store`，并把 `max_completion_tokens` 等价映射为 `max_tokens`。DSH Desktop（pi-ai `openai-completions`）携带 117 个工具定义、`stream_options.include_usage` 的完整流式请求已经实测返回 HTTP 200 并在界面显示回复。
+
 ## 客户端配置
 
 适用于 Cherry Studio、NextChat、Open WebUI、DSH 自定义 provider、OpenAI SDK 等：
@@ -71,6 +73,10 @@ Base URL : http://127.0.0.1:18080/v1
 API Key  : 在控制台生成并保存的 sk-mb365-... 密钥（未开启鉴权时任意非空占位亦可）
 Model    : deepseek-flash 或 deepseek-v4-pro
 ```
+
+### DSH Desktop
+
+DSH 模型菜单中会显示 **MoonGate · MoonBit365**，其下可直接选择 **DeepSeek Flash** 或 **DeepSeek V4 Pro**。MoonGate 未开启入站鉴权时，DSH 侧凭据填任意非空占位即可；若在控制台开启了入站鉴权，请把 DSH 的自定义 provider 凭据替换为控制台生成的 `sk-mb365-...`。
 
 ### Python SDK
 

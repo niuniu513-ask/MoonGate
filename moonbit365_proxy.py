@@ -32,7 +32,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import requests
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 SERVICE_NAME = "moonbit365-openai-proxy"
 APP_DIR = Path(__file__).resolve().parent
 DEFAULT_AUTH_FILE = r"D:\MoonBit365\data\Local\SeekMoon\auth.json"
@@ -1405,6 +1405,34 @@ class ProxyHandler(BaseHTTPRequestHandler):
         except (UnicodeDecodeError, ValueError) as exc:
             self._send_error_json(400, f"请求 JSON 无效: {exc}", "invalid_json", "invalid_request_error", rid)
             return
+        # DSH / pi-ai 的 openai-completions 客户端会携带 OpenAI 的 `store: false`。
+        # MoonBit365 的 DeepSeek 上游只做无状态转发，不识别这个可选扩展字段，
+        # 会直接返回 `unsupported parameter for DeepSeek Messages: store`。
+        # 这里在 OpenAI 兼容层吸收它，再把标准 Chat Completions 参数交给上游。
+        client_ua = str(self.headers.get("User-Agent", ""))
+        original_keys = sorted(body.keys())
+        if body.pop("store", None) is not None and client_ua.startswith("deepseek-harness/"):
+            LOG.info("DSH 兼容层：已移除上游不识别的可选参数 store（request=%s）", rid)
+        # DSH / pi-ai 会把输出上限放在新版字段 `max_completion_tokens`；
+        # MoonBit365 的 DeepSeek 入口只认经典 `max_tokens`。两者语义一致，
+        # 转发前做等价映射，不改变调用方的生成限制。
+        if body.get("max_completion_tokens") is not None:
+            completion_limit = body.pop("max_completion_tokens")
+            if body.get("max_tokens") is None:
+                body["max_tokens"] = completion_limit
+            if client_ua.startswith("deepseek-harness/"):
+                LOG.info("DSH 兼容层：max_completion_tokens=%s -> max_tokens（request=%s）", completion_limit, rid)
+        if client_ua.startswith("deepseek-harness/"):
+            shape = {
+                "original_keys": original_keys,
+                "tools": len(body["tools"]) if isinstance(body.get("tools"), list) else 0,
+                "messages": len(body["messages"]) if isinstance(body.get("messages"), list) else 0,
+                "stream_options": body.get("stream_options"),
+                "max_tokens": body.get("max_tokens"),
+                "max_completion_tokens": body.get("max_completion_tokens"),
+                "tool_choice": body.get("tool_choice"),
+            }
+            LOG.info("DSH 请求形态：%s", json.dumps(shape, ensure_ascii=False, separators=(",", ":"))[:1600])
         body.setdefault("model", "deepseek-flash")
         model = str(body.get("model", "deepseek-flash"))[:120]
         want_stream = body.get("stream") is True
