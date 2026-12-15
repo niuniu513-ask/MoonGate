@@ -1,0 +1,152 @@
+# MoonGate · MoonBit365 本地 OpenAI 兼容网关
+
+把本机 MoonBit365 桌面端已登录账号的 DeepSeek 模型额度，封装成本机可调用的 OpenAI 兼容接口，并附带一个零构建、离线可用的本地控制台。
+
+> 当前版本：**v2.0.0**。Python 标准库 + `requests`，没有 Node 构建步骤，也不引入额外数据库服务。
+
+![MoonGate 控制台总览](screenshots/overview-production.png)
+
+## 登录方式：直接读本机登录态
+
+网关**不保存账号密码，也不另做一套 MoonBit365 登录**。默认登录来源就是本机 MoonBit365 桌面端登录成功后写入的：
+
+```text
+D:\MoonBit365\data\Local\SeekMoon\auth.json
+```
+
+读取逻辑（`AccountManager._read_desktop_auth`）：
+
+- 兼容 `{ "account": { "token": "...", "user": {...} } }` 与直接平铺的 `{ "token": "...", "user": {...} }` 两种结构；
+- 只取 `token`、`login`、`user_id`、`avatar_url`，入库时 token 以明文保存在本机 `gateway.db` 供上游调用，令牌在前端与接口中始终打码；
+- 每次挑选账号前都会重读 `auth.json`，桌面端刷新令牌或切换账号后**无需重启网关**，自动热更新并恢复账号为可用；
+- 上游返回 `401/403` 时强制再读一次本机登录态；若拿到新 token，立刻用新凭据重试，不把刚刷新成功的账号误冷却；
+- 控制台「账号池 → 同步本机登录」等价于立即强制重读一次。
+
+**本机没有登录态或登录过期时，走原来的登录方式**：打开 MoonBit365 桌面端正常登录并保持登录态，网关下一次请求会自动生效。控制台「添加账号」也支持粘贴一枚已有的 MoonBit365 token，通过官方 `GET https://moonbit365.com/v1/auth/me` 验证后加入号池；这是手动录入旧登录态，不是账号密码登录。
+
+## 快速启动
+
+双击 `start.cmd`，或在本目录执行：
+
+```powershell
+D:\anaconda3\python.exe .\moonbit365_proxy.py --port 18080
+```
+
+启动后：
+
+| 项目 | 地址 / 值 |
+| --- | --- |
+| 控制台 | <http://127.0.0.1:18080/panel/> |
+| 健康检查 | <http://127.0.0.1:18080/health> |
+| OpenAI Base URL | `http://127.0.0.1:18080/v1` |
+| 模型 | `deepseek-flash`、`deepseek-v4-pro` |
+
+默认只监听 `127.0.0.1`。首次运行控制台处于「仅本机、未启用入站鉴权」模式，方便原有客户端平滑升级。
+
+### 开启入站鉴权
+
+打开控制台「API 密钥」→「生成密钥」。完整密钥只在生成时显示一次，服务端只保存 SHA-256 摘要。生成后所有 `/v1/*` 调用必须携带：
+
+```http
+Authorization: Bearer sk-mb365-...
+```
+
+撤销立即生效；即使撤销到 0 枚，鉴权也保持开启并返回 `401`，不会退回匿名模式。此时请生成新密钥或使用启动参数 `--api-key`。`--api-key` 与面板密钥可同时有效，启动参数密钥不出现在数据库中。
+
+## 支持的路由
+
+- `POST /v1/chat/completions`、`POST /chat/completions`
+- `POST /v1/deepseek/chat/completions`、`POST /deepseek/chat/completions`
+- `GET /v1/models`、`GET /v1/deepseek/models`
+- `GET /health`
+- `GET /panel/` 及 `/panel/api/*`（控制台接口默认只允许本机回环访问）
+
+`model`、`messages`、`stream`、`tools`、`temperature`、`max_tokens`、`thinking` 等字段转发给 MoonBit365 的 OpenAI 兼容上游；`reasoning_content` 原样透传。流式请求返回标准 `text/event-stream`，逐块转发并在结束时发送 `[DONE]`。上游网络抖动在收到响应头之前对同一账号最多做 3 次短重试，不会把有效登录态误打入冷却。
+
+## 客户端配置
+
+适用于 Cherry Studio、NextChat、Open WebUI、DSH 自定义 provider、OpenAI SDK 等：
+
+```text
+Base URL : http://127.0.0.1:18080/v1
+API Key  : 在控制台生成并保存的 sk-mb365-... 密钥（未开启鉴权时任意非空占位亦可）
+Model    : deepseek-flash 或 deepseek-v4-pro
+```
+
+### Python SDK
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:18080/v1", api_key="sk-mb365-你的密钥")
+resp = client.chat.completions.create(
+    model="deepseek-flash",
+    messages=[{"role": "user", "content": "只回复：pong"}],
+)
+print(resp.choices[0].message.content)
+```
+
+### curl
+
+```powershell
+$env:MOONBIT365_KEY = "sk-mb365-你的密钥"
+
+curl.exe -s http://127.0.0.1:18080/v1/chat/completions `
+  -H "Content-Type: application/json" `
+  -H "Authorization: Bearer $env:MOONBIT365_KEY" `
+  -d "{\"model\":\"deepseek-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"只回复：pong\"}]}"
+```
+
+流式 SSE：
+
+```powershell
+curl.exe -N http://127.0.0.1:18080/v1/chat/completions `
+  -H "Content-Type: application/json" `
+  -H "Authorization: Bearer $env:MOONBIT365_KEY" `
+  -d "{\"model\":\"deepseek-flash\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"数到 10\"}]}"
+```
+
+## 控制台功能
+
+- **总览**：请求总数、Token、成功率、平均延迟、首字延迟、Token 用量趋势、模型分布、最近请求、服务状态；可一键复制 Base URL。
+- **Playground**：网页内直接发消息测试整条链路，可选模型、系统提示、temperature、max tokens；展示正文、思考过程、耗时、Token 与 finish reason。
+- **账号池**：同步本机登录态、查看登录名 / UID / 打码凭据 / 健康状态 / 统计；支持暂停恢复、手动 token 校验入池、删除手动账号。桌面端账号由 `auth.json` 自动维护。
+- **请求日志**：分页、时间范围、状态与关键字筛选；点击行查看完整元数据（不含提示词、回复正文或凭据），支持导出 CSV。
+- **模型**：读取上游模型列表并缓存，可手动刷新；点击卡片直接带模型进入 Playground。
+- **API 密钥**：生成、一次性显示、前缀识别、撤销；旧密钥立即失效。
+- **设置**：热更新上游地址、代理、模型缓存、连接 / 读取超时；校验范围并即时生效，进行中的请求不受影响。
+
+界面为单文件 `panel.html`，支持浅色 / 深色主题、桌面侧栏和手机抽屉导航；宽表格在卡片内部横向滚动，不撑破页面。
+
+## 数据与日志
+
+- 默认数据目录为项目下 `data/`，可用 `--data-dir` 或 `MOONBIT365_DATA_DIR` 修改；核心文件 `data/gateway.db`（SQLite WAL）。
+- 表格：`accounts`、`requests`、`daily_stats`、`api_keys`、`kv`（运行设置）。
+- 请求日志只记录模型、状态、耗时、Token、账号标签、错误码等元数据；**不保存 messages、prompt 或 assistant 回复**。
+- `gateway.db` 包含上游 token 明文与本地 API key 摘要，请按本机敏感文件保管，不要把 `data/` 提交到仓库。
+- 桌面端退出后，只要本地 `auth.json` 仍在，网关就能继续使用；若用户退出登录导致 token 失效，请重新走 MoonBit365 原登录。
+
+## 命令行参数
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--host` | `127.0.0.1` | 监听地址 |
+| `--port` | `18080` | 监听端口 |
+| `--auth-file` | `D:\MoonBit365\data\Local\SeekMoon\auth.json` | 本机 MoonBit365 登录凭据 |
+| `--upstream` | `https://moonbit365.com/v1/deepseek` | 上游 OpenAI 兼容 Base（以 `/v1/deepseek` 结尾） |
+| `--proxy` | 空 | 上游代理，如 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:7890`；留空跟随环境代理 |
+| `--api-key` | 空 | 可选的固定启动参数密钥；面板可另外生成多枚 |
+| `--data-dir` | 项目下 `data` | SQLite 与控制台设置目录 |
+| `--panel-public` | 关 | 允许非本机访问控制台（请同时配置入站密钥） |
+| `--log-level` | `INFO` | 日志级别 |
+
+对应环境变量：`MOONBIT365_PROXY_HOST`、`MOONBIT365_PROXY_PORT`、`MOONBIT365_AUTH_FILE`、`MOONBIT365_UPSTREAM`、`MOONBIT365_UPSTREAM_PROXY`、`MOONBIT365_PROXY_KEY`、`MOONBIT365_DATA_DIR`、`MOONBIT365_PROXY_LOG_LEVEL`。
+
+## 升级与排障
+
+- 旧版 v1 仅提供转发、无持久化数据；v2 首次启动会新建 `data/gateway.db` 并从 `auth.json` 自动导入桌面端账号。停止旧进程后启动新进程即可。
+- 控制台账号为 0：确认桌面端已经在**同一 Windows 用户**下登录，且默认路径存在；或在「账号池」点「同步本机登录」。自定义路径用 `--auth-file`。
+- 账号显示暂停 / 冷却：暂停可在界面恢复；网络错误会短重试，429/5xx 按 Retry-After 或默认冷却，认证失败 5 分钟后重试。若已重新登录桌面端，可点同步立即刷新。
+- 所有请求 401：检查客户端是否带的是当前有效密钥；若面板没有密钥，生成新密钥（或重启并传 `--api-key`）。
+- 所有请求 502/503：到控制台「账号池」「请求日志」查看具体错误；优先确认本机代理端口和 MoonBit365 桌面端登录状态。
+- 请求日志排查：点击任意请求行查看 request id、账号、模型、状态、Token、首字与总耗时等元数据。

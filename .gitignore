@@ -1,0 +1,21 @@
+# 本机运行数据：数据库含上游登录 token，保持在本机
+data/
+logs/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.pid
+*.log
+
+# 本地环境与编辑器
+.env
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
