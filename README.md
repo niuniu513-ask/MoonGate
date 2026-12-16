@@ -1,7 +1,7 @@
 # MoonGate · MoonBit365 本地 OpenAI 兼容网关
 
 把本机 MoonBit365 桌面端已登录账号的 DeepSeek 模型额度，反代封装成本机可调用的 OpenAI 兼容接口，并附带一个零构建、离线可用的本地控制台。
-> 当前版本：**v2.0.1**。Python 标准库 + `requests`，没有 Node 构建步骤，也不引入额外数据库服务。
+> 当前版本：**v2.1.0**。Python 标准库 + `requests`，没有 Node 构建步骤，也不引入额外数据库服务。
 
 ![MoonGate 控制台总览](screenshots/overview-production.png)
 
@@ -139,7 +139,7 @@ curl.exe -N http://127.0.0.1:18080/v1/chat/completions `
 | `--port` | `18080` | 监听端口 |
 | `--auth-file` | `D:\MoonBit365\data\Local\SeekMoon\auth.json` | 本机 MoonBit365 登录凭据 |
 | `--upstream` | `https://moonbit365.com/v1/deepseek` | 上游 OpenAI 兼容 Base（以 `/v1/deepseek` 结尾） |
-| `--proxy` | 空 | 上游代理，如 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:7890`；留空跟随环境代理 |
+| `--proxy` | 空 | 上游代理，如 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:7890`；留空为自动模式：优先直连，连接失败时回退环境/系统代理 |
 | `--api-key` | 空 | 可选的固定启动参数密钥；面板可另外生成多枚 |
 | `--data-dir` | 项目下 `data` | SQLite 与控制台设置目录 |
 | `--panel-public` | 关 | 允许非本机访问控制台（请同时配置入站密钥） |

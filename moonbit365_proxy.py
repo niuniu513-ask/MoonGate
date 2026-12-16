@@ -17,6 +17,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import secrets
 import sqlite3
@@ -32,7 +33,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import requests
 
-VERSION = "2.0.1"
+VERSION = "2.1.0"
 SERVICE_NAME = "moonbit365-openai-proxy"
 APP_DIR = Path(__file__).resolve().parent
 DEFAULT_AUTH_FILE = r"D:\MoonBit365\data\Local\SeekMoon\auth.json"
@@ -127,6 +128,179 @@ def parse_sse_usage(text: str) -> dict[str, int]:
         "total_tokens": total,
         "cached_tokens": cached,
     }
+
+
+DIAG = logging.getLogger("moonbit365-sse-diag")
+_DIAG_LOCK = threading.Lock()
+_DIAG_PATH = APP_DIR / "logs" / "sse-diag.jsonl"
+
+
+def diag_sse(event: str, payload: dict) -> None:
+    """Append one small, metadata-only JSON line for stream troubleshooting."""
+    try:
+        _DIAG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps({"ts": datetime.now().isoformat(timespec="seconds"), "event": event, **payload}, ensure_ascii=False, separators=(",", ":"))
+        with _DIAG_LOCK:
+            with _DIAG_PATH.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+    except Exception:
+        pass
+
+
+class SSEObserver:
+    """Observe OpenAI-compatible SSE without retaining or logging its content."""
+
+    def __init__(self) -> None:
+        self._pending = bytearray()
+        self._data_lines: list[str] = []
+        self._event_type = ""
+        self.total_bytes = 0
+        self.event_count = 0
+        self.json_events = 0
+        self.malformed_events = 0
+        self.comment_lines = 0
+        self.done = False
+        self.roles: set[str] = set()
+        self.finish_reasons: set[str] = set()
+        self.content_chars = 0
+        self.reasoning_chars = 0
+        self.tool_call_chunks = 0
+        self.refusal_chars = 0
+        self.usage_seen = False
+        self.usage: dict[str, int] = {}
+        self.error: Optional[tuple[str, str]] = None
+
+    @property
+    def has_output(self) -> bool:
+        return bool(self.content_chars or self.reasoning_chars or self.tool_call_chunks or self.refusal_chars)
+
+    @property
+    def has_finish(self) -> bool:
+        return bool(self.finish_reasons)
+
+    def feed(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        self.total_bytes += len(chunk)
+        self._pending.extend(chunk)
+        while True:
+            pos = self._pending.find(b"\n")
+            if pos < 0:
+                break
+            raw = bytes(self._pending[:pos])
+            del self._pending[: pos + 1]
+            if raw.endswith(b"\r"):
+                raw = raw[:-1]
+            self._line(raw.decode("utf-8", errors="replace"))
+
+    def finish(self) -> None:
+        if self._pending:
+            raw = bytes(self._pending).rstrip(b"\r")
+            self._pending.clear()
+            self._line(raw.decode("utf-8", errors="replace"))
+        self._dispatch()
+
+    def _line(self, line: str) -> None:
+        if line == "":
+            self._dispatch()
+        elif line.startswith(":"):
+            self.comment_lines += 1
+        elif line.startswith("event:"):
+            self._event_type = line[6:].strip()
+        elif line.startswith("data:"):
+            value = line[5:]
+            if value.startswith(" "):
+                value = value[1:]
+            self._data_lines.append(value)
+
+    def _dispatch(self) -> None:
+        if not self._data_lines:
+            self._event_type = ""
+            return
+        raw = "\n".join(self._data_lines)
+        self._data_lines.clear()
+        event_type = self._event_type
+        self._event_type = ""
+        self.event_count += 1
+        if raw.strip() == "[DONE]":
+            self.done = True
+            return
+        try:
+            obj = json.loads(raw)
+        except (ValueError, TypeError):
+            self.malformed_events += 1
+            return
+        if not isinstance(obj, dict):
+            self.malformed_events += 1
+            return
+        self.json_events += 1
+        err = obj.get("error")
+        if err or event_type.lower() == "error" or str(obj.get("type") or "").lower() == "error":
+            message, code = "", ""
+            if isinstance(err, dict):
+                message = str(err.get("message") or err.get("msg") or err.get("detail") or "")
+                code = str(err.get("code") or err.get("type") or "")
+            elif err:
+                message = str(err)
+            message = message or str(obj.get("message") or obj.get("detail") or obj.get("msg") or "")
+            code = code or str(obj.get("code") or obj.get("type") or event_type or "upstream_sse_error")
+            self.error = (message[:300] or "上游在流中返回了错误", code[:100])
+            return
+        usage = obj.get("usage")
+        if isinstance(usage, dict) and usage:
+            self.usage_seen = True
+            self.usage = extract_usage(obj)
+        choices = obj.get("choices")
+        if not isinstance(choices, list):
+            return
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            finish = choice.get("finish_reason")
+            if finish not in (None, ""):
+                self.finish_reasons.add(str(finish)[:40])
+            delta = choice.get("delta")
+            if not isinstance(delta, dict):
+                delta = choice.get("message")
+            if not isinstance(delta, dict):
+                continue
+            role = delta.get("role")
+            if role:
+                self.roles.add(str(role)[:20])
+            for key in ("content", "reasoning_content", "reasoning", "reasoning_text"):
+                value = delta.get(key)
+                if isinstance(value, str) and value:
+                    if key == "content":
+                        self.content_chars += len(value)
+                    else:
+                        self.reasoning_chars += len(value)
+                elif isinstance(value, list) and value:
+                    if key == "content":
+                        self.content_chars += 1
+                    else:
+                        self.reasoning_chars += 1
+            refusal = delta.get("refusal")
+            if isinstance(refusal, str) and refusal:
+                self.refusal_chars += len(refusal)
+            tool_calls = delta.get("tool_calls")
+            if isinstance(tool_calls, list) and tool_calls:
+                self.tool_call_chunks += len(tool_calls)
+            elif isinstance(tool_calls, dict) and tool_calls:
+                self.tool_call_chunks += 1
+            function_call = delta.get("function_call")
+            if function_call:
+                self.tool_call_chunks += 1
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "bytes": self.total_bytes, "events": self.event_count, "json": self.json_events,
+            "malformed": self.malformed_events, "comments": self.comment_lines, "done": self.done,
+            "roles": sorted(self.roles), "finish": sorted(self.finish_reasons),
+            "content_chars": self.content_chars, "reasoning_chars": self.reasoning_chars,
+            "tool_chunks": self.tool_call_chunks, "refusal_chars": self.refusal_chars,
+            "usage": self.usage if self.usage_seen else None,
+            "error": {"message": self.error[0], "code": self.error[1]} if self.error else None,
+        }
 
 
 def is_loopback(host: str) -> bool:
@@ -506,6 +680,28 @@ class UpstreamClient:
     def _proxies(proxy: str) -> Optional[dict[str, str]]:
         return {"http": proxy, "https": proxy} if proxy else None
 
+    @staticmethod
+    def _route_plan(proxy: str, base: str) -> list[tuple[str, Optional[dict[str, str]], bool]]:
+        """Return ordered transport routes as (label, proxies, trust_env).
+
+        An explicitly configured proxy is always honoured. With no configured
+        proxy, prefer a fresh direct connection and keep the environment/system
+        proxy as a fallback; this avoids making every long-lived SSE stream
+        depend on a local desktop proxy that may restart or switch nodes.
+        """
+        proxy = proxy.strip()
+        if proxy:
+            return [("configured-proxy", {"http": proxy, "https": proxy}, False)]
+        direct: tuple[str, Optional[dict[str, str]], bool] = ("direct", None, False)
+        try:
+            env_proxies = requests.utils.get_environ_proxies(base)
+            has_env_proxy = any(env_proxies.get(key) for key in ("http", "https", "all"))
+        except Exception:
+            has_env_proxy = False
+        if has_env_proxy:
+            return [direct, ("env-proxy", None, True)]
+        return [direct]
+
     def _open(
         self,
         method: str,
@@ -519,10 +715,11 @@ class UpstreamClient:
         base = str(cfg["upstreamBase"]).rstrip("/")
         proxy = str(cfg.get("proxy") or "")
         timeout = timeout or (int(cfg["connectTimeout"]), int(cfg["readTimeout"]))
+        routes = self._route_plan(proxy, base)
         attempted: set[str] = set()
         last_http: Optional[UpstreamHTTPError] = None
         last_exc: Optional[Exception] = None
-        max_attempts = 3
+        max_attempts = 5
         while True:
             acc = self.accounts.pick(attempted)
             if acc is None:
@@ -531,10 +728,12 @@ class UpstreamClient:
             self.accounts.touch(acc["id"])
             resp: Optional[requests.Response] = None
             # 上游/本机代理偶发 SSL EOF、RemoteDisconnected。这些错误发生在
-            # 收到任何响应头之前，不代表 token 失效；对同一账号做短重试，
-            # 且绝不因传输层抖动把账号打入冷却。
+            # 收到任何响应头之前，不代表 token 失效。指数退避 + 抖动并在
+            # 直连与环境代理之间切换，且绝不因传输层抖动把账号打入冷却。
             for attempt in range(1, max_attempts + 1):
+                route_name, proxies, trust_env = routes[(attempt - 1) % len(routes)]
                 session = requests.Session()
+                session.trust_env = trust_env
                 try:
                     resp = session.request(
                         method,
@@ -543,21 +742,22 @@ class UpstreamClient:
                         headers=self._headers(acc["token"], stream),
                         stream=stream,
                         timeout=timeout,
-                        proxies=self._proxies(proxy),
+                        proxies=proxies,
                     )
                     break
                 except requests.RequestException as exc:
                     session.close()
                     last_exc = exc
                     if attempt < max_attempts:
-                        delay = 0.35 * attempt
+                        delay = min(4.0, 0.5 * (2 ** (attempt - 1))) + random.uniform(0.0, 0.25)
+                        next_name = routes[attempt % len(routes)][0]
                         LOG.warning(
-                            "账号 %s 网络错误（第 %d/%d 次，%.2fs 后重试）: %s",
-                            acc["name"], attempt, max_attempts, delay, str(exc)[:200],
+                            "账号 %s 网络错误（第 %d/%d 次，route=%s，%.2fs 后换用 %s 重试）: %s: %s",
+                            acc["name"], attempt, max_attempts, route_name, delay, next_name, type(exc).__name__, str(exc)[:200],
                         )
                         time.sleep(delay)
                         continue
-                    LOG.warning("账号 %s 网络错误（已重试 %d 次）: %s: %s", acc["name"], max_attempts, type(exc).__name__, str(exc)[:260])
+                    LOG.warning("账号 %s 网络错误（route=%s，已尝试 %d 次）: %s: %s", acc["name"], route_name, max_attempts, type(exc).__name__, str(exc)[:260])
             if resp is None:
                 continue
             code = resp.status_code
@@ -762,7 +962,7 @@ class AppContext:
         if "proxy" in body:
             value = str(body["proxy"] or "").strip()
             if value and not re.match(r"^(http|https|socks5h?|socks4a?)://", value, re.I):
-                raise ValueError("上游代理需要以 http://、https:// 或 socks5:// 开头；留空表示跟随系统环境")
+                raise ValueError("上游代理需要以 http://、https:// 或 socks5:// 开头；留空表示自动（优先直连，失败回退系统环境代理）")
             updates["proxy"] = value[:300]
         for key, lo, hi, label in [
             ("modelCacheTtl", 0, 86400, "模型缓存时间"),
@@ -1442,98 +1642,230 @@ class ProxyHandler(BaseHTTPRequestHandler):
             "client": self.client_address[0], "user_agent": str(self.headers.get("User-Agent", ""))[:300],
             "key_label": self._key_label(),
         }
-        try:
-            session, resp, acc = self.ctx.upstream.open_chat(payload, stream=want_stream)
-        except UpstreamHTTPError as exc:
-            elapsed = (time.time() - started) * 1000
-            LOG.warning("POST %s model=%s -> %s %s", path, model, exc.status, exc.message)
-            self.ctx.log_request(**{**meta, "account_id": (exc.account or {}).get("id"), "account_name": (exc.account or {}).get("name", ""), "status": exc.status, "success": 0, "latency_ms": elapsed, "error_code": exc.code, "error_message": exc.message})
-            self._send_bytes(exc.status, exc.body, exc.ctype, {"X-Request-Id": rid})
-            return
-        except UpstreamError as exc:
-            elapsed = (time.time() - started) * 1000
-            LOG.warning("POST %s model=%s -> %s %s", path, model, exc.status, exc)
-            self.ctx.log_request(**{**meta, "status": exc.status, "success": 0, "latency_ms": elapsed, "error_code": exc.code, "error_message": str(exc)})
-            self._send_error_json(exc.status, str(exc), exc.code, "upstream_error", rid)
-            return
-
-        try:
-            status = resp.status_code
-            ctype = resp.headers.get("Content-Type", "application/json; charset=utf-8")
-            if status != 200:
-                data = resp.content
+        stream_retries = 3 if want_stream else 1
+        for stream_try in range(1, stream_retries + 1):
+            try:
+                session, resp, acc = self.ctx.upstream.open_chat(payload, stream=want_stream)
+            except UpstreamHTTPError as exc:
                 elapsed = (time.time() - started) * 1000
-                msg, code = extract_error_info(data)
-                LOG.warning("POST %s model=%s stream=%s -> %s %.2fs %s", path, model, want_stream, status, elapsed / 1000, msg[:160])
-                self.ctx.log_request(**{**meta, "account_id": acc["id"], "account_name": acc["name"], "status": status, "success": 0, "latency_ms": elapsed, "error_code": code or f"upstream_http_{status}", "error_message": msg})
-                self._send_bytes(status, data, ctype, {"X-Request-Id": rid})
+                LOG.warning("POST %s model=%s -> %s %s", path, model, exc.status, exc.message)
+                self.ctx.log_request(**{**meta, "account_id": (exc.account or {}).get("id"), "account_name": (exc.account or {}).get("name", ""), "status": exc.status, "success": 0, "latency_ms": elapsed, "error_code": exc.code, "error_message": exc.message})
+                self._send_bytes(exc.status, exc.body, exc.ctype, {"X-Request-Id": rid})
+                return
+            except UpstreamError as exc:
+                elapsed = (time.time() - started) * 1000
+                LOG.warning("POST %s model=%s -> %s %s", path, model, exc.status, exc)
+                self.ctx.log_request(**{**meta, "status": exc.status, "success": 0, "latency_ms": elapsed, "error_code": exc.code, "error_message": str(exc)})
+                self._send_error_json(exc.status, str(exc), exc.code, "upstream_error", rid)
                 return
 
-            if want_stream:
-                self._relay_stream(resp, meta, started, acc)
-            else:
-                data = resp.content
-                elapsed = (time.time() - started) * 1000
-                usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached_tokens": 0}
-                try:
-                    parsed = json.loads(data.decode("utf-8"))
-                    usage = extract_usage(parsed)
-                except (UnicodeDecodeError, ValueError):
-                    pass
-                self.ctx.accounts.mark_success(acc["id"])
-                self.ctx.log_request(**{**meta, "account_id": acc["id"], "account_name": acc["name"], "status": 200, "success": 1, "latency_ms": elapsed, **usage})
-                LOG.info("POST %s model=%s stream=False -> 200 %.2fs tokens=%s+%s account=%s", path, model, elapsed / 1000, usage["prompt_tokens"], usage["completion_tokens"], acc["name"])
-                self._send_bytes(200, data, ctype, {"X-Request-Id": rid})
-        finally:
-            resp.close()
-            session.close()
+            retry_info: dict[str, Any] = {}
+            try:
+                status = resp.status_code
+                ctype = resp.headers.get("Content-Type", "application/json; charset=utf-8")
+                if status != 200:
+                    data = resp.content
+                    elapsed = (time.time() - started) * 1000
+                    msg, code = extract_error_info(data)
+                    LOG.warning("POST %s model=%s stream=%s -> %s %.2fs %s", path, model, want_stream, status, elapsed / 1000, msg[:160])
+                    self.ctx.log_request(**{**meta, "account_id": acc["id"], "account_name": acc["name"], "status": status, "success": 0, "latency_ms": elapsed, "error_code": code or f"upstream_http_{status}", "error_message": msg})
+                    self._send_bytes(status, data, ctype, {"X-Request-Id": rid})
+                    return
 
-    def _relay_stream(self, resp: requests.Response, meta: dict, started: float, acc: dict) -> None:
-        """Forward upstream SSE chunks immediately using HTTP/1.1 chunked encoding."""
-        ctype = resp.headers.get("Content-Type", "text/event-stream; charset=utf-8")
-        if "text/event-stream" not in ctype.lower():
-            ctype = "text/event-stream; charset=utf-8"
+                if want_stream:
+                    result = self._relay_stream(resp, meta, started, acc)
+                    if result.get("committed"):
+                        return
+                    retry_info = result
+                else:
+                    data = resp.content
+                    elapsed = (time.time() - started) * 1000
+                    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached_tokens": 0}
+                    try:
+                        parsed = json.loads(data.decode("utf-8"))
+                        usage = extract_usage(parsed)
+                    except (UnicodeDecodeError, ValueError):
+                        pass
+                    self.ctx.accounts.mark_success(acc["id"])
+                    self.ctx.log_request(**{**meta, "account_id": acc["id"], "account_name": acc["name"], "status": 200, "success": 1, "latency_ms": elapsed, **usage})
+                    LOG.info("POST %s model=%s stream=False -> 200 %.2fs tokens=%s+%s account=%s", path, model, elapsed / 1000, usage["prompt_tokens"], usage["completion_tokens"], acc["name"])
+                    self._send_bytes(200, data, ctype, {"X-Request-Id": rid})
+                    return
+            finally:
+                resp.close()
+                session.close()
+
+            code = str(retry_info.get("code") or "upstream_stream_failed")
+            detail = str(retry_info.get("detail") or "上游流没有返回有效内容")
+            if stream_try >= stream_retries:
+                elapsed = (time.time() - started) * 1000
+                LOG.warning("POST %s model=%s 流式请求重试 %d 次仍失败（%s）: %s", path, model, stream_retries, code, detail[:200])
+                self.ctx.log_request(**{**meta, "account_id": acc["id"], "account_name": acc["name"], "status": 502, "success": 0, "latency_ms": elapsed, "error_code": code, "error_message": detail[:500]})
+                self._send_error_json(502, f"上游流式响应重试 {stream_retries} 次仍失败：{detail}", code, "upstream_error", rid)
+                return
+            delay = min(3.0, 0.5 * (2 ** (stream_try - 1))) + random.uniform(0.0, 0.25)
+            LOG.warning("上游流未提交给客户端（第 %d/%d 次，%s），%.2fs 后重建连接: %s", stream_try, stream_retries, code, delay, detail[:180])
+            time.sleep(delay)
+
+    @staticmethod
+    def _sse_error_event(message: str, code: str) -> bytes:
+        payload = {"error": {"message": str(message)[:500], "type": "upstream_error", "code": code}}
+        return b"\n\ndata: " + json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n\n"
+
+    def _relay_stream(self, resp: requests.Response, meta: dict, started: float, acc: dict) -> dict:
+        """Relay SSE with pre-commit buffering, integrity checks and retry handoff.
+
+        The upstream stream is tapped until the first real delta (content,
+        reasoning or tool call), finish_reason or error. Until then nothing is
+        sent to the client, so an empty 200 stream or a connection that dies
+        before producing output can be retried transparently. Once committed,
+        chunks are forwarded immediately. A later interruption becomes an
+        in-band OpenAI-style error event instead of a fake successful stream.
+        """
         rid = meta["id"]
-        tail = bytearray()
+        obs = SSEObserver()
+        chunks = resp.iter_content(chunk_size=None)
+        buffered: list[bytes] = []
+        committed = False
         ttft_ms: Optional[float] = None
         aborted = False
-        completed = False
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Cache-Control", "no-cache, no-store")
-            self.send_header("X-Accel-Buffering", "no")
-            self.send_header("X-Request-Id", rid)
-            self.send_header("Transfer-Encoding", "chunked")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.close_connection = True
-            for chunk in resp.iter_content(chunk_size=None):
-                if not chunk:
-                    continue
-                if ttft_ms is None:
-                    ttft_ms = (time.time() - started) * 1000
-                if len(tail) < 131072:
-                    tail.extend(chunk)
-                    if len(tail) > 131072:
-                        del tail[: len(tail) - 131072]
-                self.wfile.write(f"{len(chunk):X}\r\n".encode("ascii") + chunk + b"\r\n")
-                self.wfile.flush()
+        read_error: Optional[Exception] = None
+
+        def write_chunk(data: bytes) -> None:
+            self.wfile.write(f"{len(data):X}\r\n".encode("ascii") + data + b"\r\n")
+            self.wfile.flush()
+
+        def finish_chunked() -> None:
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
-            completed = True
-        except (BrokenPipeError, ConnectionResetError):
+
+        def precommit_failure(code: str, detail: str) -> dict:
+            diag_sse("precommit_failure", {"rid": rid, "elapsed_ms": round((time.time() - started) * 1000, 1), "code": code, "detail": detail[:300], "summary": obs.summary()})
+            return {"committed": False, "code": code, "detail": detail}
+
+        # ---- phase 1: wait for something worth committing to the client ----
+        try:
+            while not committed:
+                try:
+                    chunk = next(chunks)
+                except StopIteration:
+                    chunk = None
+                except (requests.RequestException, OSError) as exc:
+                    detail = f"{type(exc).__name__}: {str(exc)[:280]}"
+                    return precommit_failure("upstream_stream_interrupted", detail)
+                if chunk is None:
+                    obs.finish()
+                    if obs.error:
+                        msg, code = obs.error
+                        return precommit_failure("upstream_sse_error", f"{msg} ({code})")
+                    detail = "上游流已结束，但没有输出内容、finish_reason 或正常完成标记"
+                    return precommit_failure("upstream_empty_stream", detail)
+                if not chunk:
+                    continue
+                obs.feed(chunk)
+                buffered.append(chunk)
+                if obs.error:
+                    msg, code = obs.error
+                    return precommit_failure("upstream_sse_error", f"{msg} ({code})")
+                if obs.has_output or obs.has_finish:
+                    committed = True
+                    ttft_ms = (time.time() - started) * 1000
+                    ctype = resp.headers.get("Content-Type", "text/event-stream; charset=utf-8")
+                    if "text/event-stream" not in ctype.lower():
+                        ctype = "text/event-stream; charset=utf-8"
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Cache-Control", "no-cache, no-store")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.send_header("X-Request-Id", rid)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                    for part in buffered:
+                        write_chunk(part)
+                    buffered.clear()
+
+            # ---- phase 2: stream live until upstream closes or breaks ----
+            while True:
+                try:
+                    chunk = next(chunks)
+                except StopIteration:
+                    break
+                except (requests.RequestException, OSError) as exc:
+                    read_error = exc
+                    break
+                if not chunk:
+                    continue
+                obs.feed(chunk)
+                try:
+                    write_chunk(chunk)
+                except OSError:
+                    aborted = True
+                    break
+            if not aborted:
+                obs.finish()
+        except OSError:
+            # A write to the downstream client failed while sending the
+            # committed headers/buffer.
             aborted = True
-        finally:
-            elapsed = (time.time() - started) * 1000
-            if aborted:
-                self.ctx.log_request(**{**meta, "account_id": acc["id"], "account_name": acc["name"], "status": 499, "success": 0, "latency_ms": elapsed, "ttft_ms": ttft_ms, "error_code": "client_closed", "error_message": "客户端提前断开了连接"})
-                LOG.info("POST %s model=%s client disconnected during stream", meta["endpoint"], meta["model"])
-            elif completed:
-                usage = parse_sse_usage(tail.decode("utf-8", errors="replace"))
+
+        elapsed = (time.time() - started) * 1000
+        summary = obs.summary()
+        if aborted:
+            self.ctx.log_request(**{**meta, "account_id": acc["id"], "account_name": acc["name"], "status": 499, "success": 0, "latency_ms": elapsed, "ttft_ms": ttft_ms, "error_code": "client_closed", "error_message": "客户端提前断开了连接"})
+            LOG.info("POST %s model=%s client disconnected during stream", meta["endpoint"], meta["model"])
+            diag_sse("client_aborted", {"rid": rid, "elapsed_ms": round(elapsed, 1), "ttft_ms": round(ttft_ms or 0, 1), "summary": summary})
+            return {"committed": True}
+
+        # A complete SSE ending whose only issue is a missing final HTTP chunk
+        # terminator is still usable by the client.
+        if read_error is not None and obs.done and obs.has_finish and not obs.error:
+            diag_sse("upstream_trailing_error_after_done", {"rid": rid, "detail": f"{type(read_error).__name__}: {str(read_error)[:280]}", "summary": summary})
+            read_error = None
+
+        failure_code, failure_detail = "", ""
+        error_already_forwarded = False
+        if read_error is not None:
+            failure_code = "upstream_stream_interrupted"
+            failure_detail = f"{type(read_error).__name__}: {str(read_error)[:280]}"
+        elif obs.error:
+            msg, err_code = obs.error
+            failure_code = err_code or "upstream_sse_error"
+            failure_detail = msg
+            error_already_forwarded = True
+        elif not (obs.has_finish or obs.done):
+            failure_code = "upstream_incomplete_stream"
+            failure_detail = "上游流结束时没有 finish_reason 或 [DONE]"
+
+        try:
+            if failure_code:
+                if not error_already_forwarded:
+                    write_chunk(self._sse_error_event(f"上游流式响应中断（{failure_detail}）", failure_code))
+                if not obs.done:
+                    write_chunk(b"\n\ndata: [DONE]\n\n")
+                finish_chunked()
+                LOG.warning("POST %s model=%s 流式响应失败（%s）: %s | %s", meta["endpoint"], meta["model"], failure_code, failure_detail[:160], json.dumps(summary, ensure_ascii=False)[:500])
+                self.ctx.log_request(**{**meta, "account_id": acc["id"], "account_name": acc["name"], "status": 502, "success": 0, "latency_ms": elapsed, "ttft_ms": ttft_ms, "error_code": "upstream_stream_error" if obs.error else failure_code, "error_message": failure_detail[:500]})
+                diag_sse("stream_failed", {"rid": rid, "elapsed_ms": round(elapsed, 1), "ttft_ms": round(ttft_ms or 0, 1), "code": failure_code, "detail": failure_detail[:300], "summary": summary})
+            else:
+                if not obs.done:
+                    # Some compatible upstreams omit [DONE] but still send a
+                    # real finish_reason. Normalise the terminator so OpenAI
+                    # streaming clients finish cleanly.
+                    write_chunk(b"\n\ndata: [DONE]\n\n")
+                finish_chunked()
+                usage = obs.usage if obs.usage_seen else {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached_tokens": 0}
                 self.ctx.accounts.mark_success(acc["id"])
                 self.ctx.log_request(**{**meta, "account_id": acc["id"], "account_name": acc["name"], "status": 200, "success": 1, "latency_ms": elapsed, "ttft_ms": ttft_ms, **usage})
-                LOG.info("POST %s model=%s stream=True -> 200 %.2fs ttfb=%s tokens=%s+%s account=%s", meta["endpoint"], meta["model"], elapsed / 1000, (f"{ttft_ms:.0f}ms" if ttft_ms is not None else "?"), usage["prompt_tokens"], usage["completion_tokens"], acc["name"])
+                LOG.info("POST %s model=%s stream=True -> 200 %.2fs ttfb=%s tokens=%s+%s usage=%s account=%s", meta["endpoint"], meta["model"], elapsed / 1000, (f"{ttft_ms:.0f}ms" if ttft_ms is not None else "?"), usage["prompt_tokens"], usage["completion_tokens"], "yes" if obs.usage_seen else "missing", acc["name"])
+                if not obs.usage_seen or not obs.done:
+                    diag_sse("stream_anomaly", {"rid": rid, "elapsed_ms": round(elapsed, 1), "ttft_ms": round(ttft_ms or 0, 1), "summary": summary})
+        except OSError:
+            # Client vanished while we were writing an error/normal terminator.
+            self.ctx.log_request(**{**meta, "account_id": acc["id"], "account_name": acc["name"], "status": 499, "success": 0, "latency_ms": elapsed, "ttft_ms": ttft_ms, "error_code": "client_closed", "error_message": "客户端提前断开了连接"})
+            LOG.info("POST %s model=%s client disconnected while finalising stream", meta["endpoint"], meta["model"])
+        return {"committed": True}
 
 
 # ---------------------------------------------------------------------------
