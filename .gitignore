@@ -1,6 +1,7 @@
 # 本机运行数据：数据库含上游登录 token，保持在本机
 data/
 logs/
+backup/
 *.db
 *.db-shm
 *.db-wal

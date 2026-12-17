@@ -1,7 +1,7 @@
 # MoonGate · MoonBit365 本地 OpenAI 兼容网关
 
 把本机 MoonBit365 桌面端已登录账号的 DeepSeek 模型额度，反代封装成本机可调用的 OpenAI 兼容接口，并附带一个零构建、离线可用的本地控制台。
-> 当前版本：**v2.1.0**。Python 标准库 + `requests`，没有 Node 构建步骤，也不引入额外数据库服务。
+> 当前版本：**v2.2.0**。Python 标准库 + `requests`，没有 Node 构建步骤，也不引入额外数据库服务。
 
 ![MoonGate 控制台总览](screenshots/overview-production.png)
 
@@ -25,7 +25,7 @@ D:\MoonBit365\data\Local\SeekMoon\auth.json
 
 ## 快速启动
 
-双击 `start.cmd`，或在本目录执行：
+双击 `start.cmd`：它只负责在后台拉起无窗口守护器并立即退出，不保留终端窗口。后台服务已由计划任务托管时，双击不会重复启动网关。需要前台调试时才手动执行：
 
 ```powershell
 D:\anaconda3\python.exe .\moonbit365_proxy.py --port 18080
@@ -41,6 +41,14 @@ D:\anaconda3\python.exe .\moonbit365_proxy.py --port 18080
 | 模型 | `deepseek-flash`、`deepseek-v4-pro` |
 
 默认只监听 `127.0.0.1`。首次运行控制台处于「仅本机、未启用入站鉴权」模式，方便原有客户端平滑升级。
+
+### 本机部署位置与自启
+
+- 项目、运行数据、日志和迁移备份统一放在 **`D:\MoonGate`**，网关运行不再占用 C 盘项目目录；`data/`、`logs/`、`backup/` 均已排除在 Git 之外。
+- Windows 计划任务 **`MoonGate Gateway`** 用 `D:\anaconda3\pythonw.exe "D:\MoonGate\run-gateway.pyw" --wait-for-dsh` 启动无窗口守护器，工作目录 `D:\MoonGate`。`pythonw.exe` 不带控制台窗口，子进程也以 `CREATE_NO_WINDOW` 启动，所以常驻期间没有 PowerShell、CMD 或终端窗口。
+- 登录后守护器检测到 DSH 即启动网关；Python 退出后约 3 秒自动拉起，健康检查正常时只监控、不重复启动。守护器和网关加入 Windows Job Object，守护器被结束时网关一并退出，避免遗留孤儿进程。
+- `run-gateway.pyw` 与 `start.cmd` 都按自身所在目录定位程序、数据和日志，移动项目后无需改脚本内部路径；计划任务中的绝对路径需要随目录迁移一起更新。守护日志写入 `logs/supervisor.log`，网关标准输出/错误写入 `logs/gateway-runtime.log`（运行数据不随 Git 发布）。
+- 迁移到 D 盘前的旧版文件、任务计划 XML 备份在 `D:\MoonGate\backup\`，仅作本机回滚，不随 Git 发布。
 
 ### 开启入站鉴权
 
@@ -60,7 +68,20 @@ Authorization: Bearer sk-mb365-...
 - `GET /health`
 - `GET /panel/` 及 `/panel/api/*`（控制台接口默认只允许本机回环访问）
 
-`model`、`messages`、`stream`、`tools`、`temperature`、`max_tokens`、`thinking` 等字段转发给 MoonBit365 的 OpenAI 兼容上游；`reasoning_content` 原样透传。流式请求返回标准 `text/event-stream`，逐块转发并在结束时发送 `[DONE]`。上游网络抖动在收到响应头之前对同一账号最多做 3 次短重试，不会把有效登录态误打入冷却。
+`model`、`messages`、`stream`、`tools`、`temperature`、`max_tokens`、`thinking` 等字段转发给 MoonBit365 的 OpenAI 兼容上游；`reasoning_content` 原样透传。流式请求返回标准 `text/event-stream`，逐块转发并在结束时发送 `[DONE]`。上游网络抖动在收到响应头之前对同一账号最多做 5 次指数退避重试，不会把有效登录态误打入冷却。流式请求在首个真实输出前不会向客户端提交响应头，空流或早断会透明重试；已经开始的流若被上游中断，会发送 OpenAI 风格错误事件并如实记录为 502，不再伪报 200 成功。
+
+### 真直连：绕过 TUN / fake-IP
+
+很多代理客户端（FlClash、Clash Verge、Mihomo 等）开启 TUN 模式后会接管默认路由，并把域名解析成 `198.18.0.0/15` 的 fake-IP。此时只设置 `trust_env=False` 或清空 `HTTP_PROXY` 仍然会经过代理核心，节点抖动就会表现为上游流式响应中途 `Response ended prematurely`。
+
+`--proxy` 留空（控制台「上游代理」留空）时，网关会：
+
+1. 枚举本机物理网卡 IPv4（自动排除 `198.18.0.0/15` fake-IP、回环、链路本地地址）；
+2. 从绑定该网卡源地址的 UDP socket 向真实 DNS 查询上游 A 记录，得到真实公网 IP；
+3. 通过绑定同一物理网卡源地址的 TCP/TLS 连接直连上游（SNI 与证书校验仍针对 `moonbit365.com`，Host 头保持原域名）；
+4. 物理直连不可用时回退普通直连（`trust_env=False`），不会因为 TUN 存在就拒绝工作。
+
+路由发现约 0.2 秒，结果缓存 5 分钟并后台预热；连接失败会立即失效缓存并重新发现。`GET /health` 的 `direct` 字段会显示当前是否已进入 `physical-bypass` 以及使用的物理源 IP、上游真实 IP 与 DNS。填写了显式上游代理时则始终只走该代理，不启用物理直连。
 
 兼容层会自动吸收新版 OpenAI 客户端的两个差异：移除上游不识别的可选字段 `store`，并把 `max_completion_tokens` 等价映射为 `max_tokens`。DSH Desktop（pi-ai `openai-completions`）携带 117 个工具定义、`stream_options.include_usage` 的完整流式请求已经实测返回 HTTP 200 并在界面显示回复。
 
@@ -139,7 +160,7 @@ curl.exe -N http://127.0.0.1:18080/v1/chat/completions `
 | `--port` | `18080` | 监听端口 |
 | `--auth-file` | `D:\MoonBit365\data\Local\SeekMoon\auth.json` | 本机 MoonBit365 登录凭据 |
 | `--upstream` | `https://moonbit365.com/v1/deepseek` | 上游 OpenAI 兼容 Base（以 `/v1/deepseek` 结尾） |
-| `--proxy` | 空 | 上游代理，如 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:7890`；留空为自动模式：优先直连，连接失败时回退环境/系统代理 |
+| `--proxy` | 空 | 上游代理，如 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:7890`；留空为真直连：自动绑定物理网卡绕过 TUN/系统/环境代理，失败回退普通直连 |
 | `--api-key` | 空 | 可选的固定启动参数密钥；面板可另外生成多枚 |
 | `--data-dir` | 项目下 `data` | SQLite 与控制台设置目录 |
 | `--panel-public` | 关 | 允许非本机访问控制台（请同时配置入站密钥） |
@@ -153,5 +174,5 @@ curl.exe -N http://127.0.0.1:18080/v1/chat/completions `
 - 控制台账号为 0：确认桌面端已经在**同一 Windows 用户**下登录，且默认路径存在；或在「账号池」点「同步本机登录」。自定义路径用 `--auth-file`。
 - 账号显示暂停 / 冷却：暂停可在界面恢复；网络错误会短重试，429/5xx 按 Retry-After 或默认冷却，认证失败 5 分钟后重试。若已重新登录桌面端，可点同步立即刷新。
 - 所有请求 401：检查客户端是否带的是当前有效密钥；若面板没有密钥，生成新密钥（或重启并传 `--api-key`）。
-- 所有请求 502/503：到控制台「账号池」「请求日志」查看具体错误；优先确认本机代理端口和 MoonBit365 桌面端登录状态。
+- 所有请求 502/503：到控制台「账号池」「请求日志」查看具体错误；直连模式下确认本机到 `moonbit365.com:443` 的网络可达，以及 MoonBit365 桌面端登录状态。
 - 请求日志排查：点击任意请求行查看 request id、账号、模型、状态、Token、首字与总耗时等元数据。

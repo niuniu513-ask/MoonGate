@@ -13,6 +13,7 @@ import csv
 import hashlib
 import hmac
 import io
+import ipaddress
 import json
 import logging
 import math
@@ -20,7 +21,10 @@ import os
 import random
 import re
 import secrets
+import socket
 import sqlite3
+import struct
+import subprocess
 import sys
 import threading
 import time
@@ -29,11 +33,12 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import requests
+from requests.adapters import HTTPAdapter
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 SERVICE_NAME = "moonbit365-openai-proxy"
 APP_DIR = Path(__file__).resolve().parent
 DEFAULT_AUTH_FILE = r"D:\MoonBit365\data\Local\SeekMoon\auth.json"
@@ -647,6 +652,287 @@ class AccountManager:
 
 
 # ---------------------------------------------------------------------------
+# true direct transport: bypass TUN / fake-IP proxies by binding a physical NIC
+# ---------------------------------------------------------------------------
+
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_LINK_LOCAL_NET = ipaddress.ip_network("169.254.0.0/16")
+_LOOPBACK_NET = ipaddress.ip_network("127.0.0.0/8")
+_VIRTUAL_IFACE_HINTS = (
+    "flclash", "clash", "mihomo", "meta tunnel", "sing-box", "singbox",
+    "tun", "tap", "virtual", "vmware", "virtualbox", "vbox", "hyper-v",
+    "vethernet", "wsl", "loopback", "tailscale", "zerotier", "wireguard",
+    "openvpn", "vpn", "proxy",
+)
+
+
+def _usable_source_ip(value: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(str(value).strip())
+    except ValueError:
+        return False
+    if addr.version != 4 or addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+        return False
+    return addr not in _FAKE_IP_NET and addr not in _LINK_LOCAL_NET and addr not in _LOOPBACK_NET
+
+
+def _usable_public_ip(value: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(str(value).strip())
+    except ValueError:
+        return False
+    return addr.version == 4 and addr.is_global and addr not in _FAKE_IP_NET
+
+
+def _usable_dns_server(value: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(str(value).strip())
+    except ValueError:
+        return False
+    if addr.version != 4 or addr.is_unspecified or addr.is_multicast or addr.is_loopback:
+        return False
+    return addr not in _FAKE_IP_NET and addr not in _LINK_LOCAL_NET
+
+
+def _skip_dns_name(data: bytes, off: int) -> int:
+    """Return the offset just past a (possibly compressed) DNS name."""
+    while off < len(data):
+        length = data[off]
+        if length == 0:
+            return off + 1
+        if length & 0xC0 == 0xC0:
+            return off + 2
+        off += 1 + length
+    return len(data)
+
+
+def _dns_query_a(host: str, server: str, source_ip: str, timeout: float = 1.8) -> tuple[list[str], int]:
+    """Resolve A records over UDP from a socket bound to source_ip.
+
+    Binding both the UDP socket and the later TCP socket to the physical NIC's
+    address is what makes this independent of a TUN fake-IP DNS resolver.
+    """
+    labels = [label for label in host.rstrip(".").split(".") if label]
+    qname = b"".join(bytes([len(label)]) + label.encode("ascii") for label in labels) + b"\x00"
+    tid = random.randint(0, 0xFFFF)
+    packet = struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 0) + qname + struct.pack(">HH", 1, 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.bind((source_ip, 0))
+        sock.settimeout(timeout)
+        sock.sendto(packet, (server, 53))
+        data, _peer = sock.recvfrom(4096)
+    finally:
+        sock.close()
+    if len(data) < 12:
+        return [], 0
+    rid, flags, qdcount, ancount, _ns, _ar = struct.unpack(">HHHHHH", data[:12])
+    if rid != tid or flags & 0x000F:
+        return [], 0
+    off = 12
+    for _ in range(qdcount):
+        off = _skip_dns_name(data, off) + 4
+        if off > len(data):
+            return [], 0
+    ips: list[str] = []
+    ttl_min: Optional[int] = None
+    for _ in range(ancount):
+        off = _skip_dns_name(data, off)
+        if off + 10 > len(data):
+            break
+        rtype, rclass, ttl, rdlen = struct.unpack(">HHIH", data[off:off + 10])
+        off += 10
+        if off + rdlen > len(data):
+            break
+        if rtype == 1 and rclass == 1 and rdlen == 4:
+            ip = socket.inet_ntoa(data[off:off + 4])
+            if ip not in ips:
+                ips.append(ip)
+            ttl_min = ttl if ttl_min is None else min(ttl_min, ttl)
+        off += rdlen
+    return ips, int(ttl_min if ttl_min is not None else 60)
+
+
+def _tcp_reachable(source_ip: str, ip: str, port: int, timeout: float = 2.0) -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind((source_ip, 0))
+        sock.settimeout(timeout)
+        sock.connect((ip, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def _query_physical_interfaces() -> list[dict]:
+    """Ask Windows for up interfaces with IPv4 + DNS, dropping virtual/TUN ones."""
+    script = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+        "@(Get-NetIPConfiguration | Where-Object { $_.NetAdapter.Status -eq 'Up' -and $_.IPv4Address } | ForEach-Object {"
+        "  [pscustomobject]@{ alias=[string]$_.InterfaceAlias; desc=[string]$_.InterfaceDescription;"
+        "    ips=@($_.IPv4Address | ForEach-Object { [string]$_.IPAddress });"
+        "    dns=@($_.DNSServer | Where-Object { $_.AddressFamily -eq 2 } | ForEach-Object { [string]$_.ServerAddresses }) } })"
+        " | ConvertTo-Json -Compress -Depth 4"
+    )
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        done = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+            capture_output=True, timeout=8, creationflags=flags,
+        )
+        text = done.stdout.decode("utf-8", errors="replace").lstrip("\ufeff").strip()
+        data = json.loads(text) if text else []
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list):
+        return []
+    interfaces: list[dict] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        alias = str(item.get("alias") or "")
+        desc = str(item.get("desc") or "")
+        label = f"{alias} {desc}".lower()
+        if any(hint in label for hint in _VIRTUAL_IFACE_HINTS):
+            continue
+        ips = item.get("ips") or []
+        dns = item.get("dns") or []
+        if isinstance(ips, str):
+            ips = [ips]
+        if isinstance(dns, str):
+            dns = [dns]
+        for ip in ips:
+            if _usable_source_ip(ip):
+                interfaces.append({
+                    "alias": alias or desc or "physical",
+                    "src": str(ip).strip(),
+                    "dns": [str(d).strip() for d in dns if _usable_dns_server(d)],
+                })
+    return interfaces
+
+
+def _fallback_interfaces() -> list[dict]:
+    """Enumerate local IPv4s via the OS hostname table (fast, no subprocess)."""
+    result: list[dict] = []
+    seen: set[str] = set()
+    try:
+        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return result
+    for info in infos:
+        ip = str(info[4][0])
+        if ip not in seen and _usable_source_ip(ip):
+            seen.add(ip)
+            result.append({"alias": "physical", "src": ip, "dns": []})
+    # VirtualBox host-only adapters commonly use 192.168.56.0/24; probe them
+    # after real LAN/WLAN addresses so discovery does not wait on their timeout.
+    result.sort(key=lambda item: item["src"].startswith("192.168.56."))
+    return result
+
+
+class DirectRouteResolver:
+    """Find (physical source IP, real upstream IP) pairs for direct traffic.
+
+    FlClash/Mihomo-style TUN mode installs a default route and fake-IP DNS
+    (198.18.0.0/15). ``requests`` honouring or ignoring HTTP_PROXY therefore
+    still goes through the proxy core. Binding DNS + TCP to the physical
+    adapter's own address sends the packets out of that adapter instead.
+    """
+
+    def __init__(self, ttl: float = 300.0, negative_ttl: float = 20.0):
+        self.ttl = ttl
+        self.negative_ttl = negative_ttl
+        self._lock = threading.RLock()
+        self._cache: dict[tuple[str, int], tuple[float, Optional[dict]]] = {}
+        self._iface_cache: tuple[float, list[dict]] = (0.0, [])
+        self._last_log = ""
+
+    def _interfaces(self, refresh: bool = False) -> list[dict]:
+        now = time.time()
+        if not refresh and self._iface_cache[1] and now - self._iface_cache[0] < 60:
+            return self._iface_cache[1]
+        items = _fallback_interfaces()
+        if not items:
+            items = _query_physical_interfaces()
+        self._iface_cache = (now, items)
+        return items
+
+    def _discover(self, host: str, port: int) -> Optional[dict]:
+        for iface in self._interfaces(refresh=True):
+            src = iface["src"]
+            servers = list(iface.get("dns") or [])
+            for extra in ("223.5.5.5", "119.29.29.29"):
+                if extra not in servers:
+                    servers.append(extra)
+            for server in servers:
+                try:
+                    ips, _ttl = _dns_query_a(host, server, src)
+                except (OSError, UnicodeError, struct.error, ValueError):
+                    continue
+                for ip in ips:
+                    if _usable_public_ip(ip) and _tcp_reachable(src, ip, port):
+                        return {"src": src, "ip": ip, "port": port, "iface": iface.get("alias", "physical"), "dns": server}
+        return None
+
+    def resolve(self, host: str, port: int = 443) -> Optional[dict]:
+        host = (host or "").strip().lower().rstrip(".")
+        if not host:
+            return None
+        key = (host, port)
+        with self._lock:
+            now = time.time()
+            cached = self._cache.get(key)
+            if cached and cached[0] > now:
+                return cached[1]
+            route = self._discover(host, port)
+            self._cache[key] = (now + (self.ttl if route else self.negative_ttl), route)
+            if route:
+                label = f"{route['iface']} {route['src']} -> {host} ({route['ip']}:{port})"
+                if label != self._last_log:
+                    LOG.info("直连路由已就绪：%s，绕过 TUN/系统代理", label)
+                    self._last_log = label
+            else:
+                LOG.warning("未找到可绕过 TUN 的物理直连路由：%s:%s（将回退普通直连）", host, port)
+            return route
+
+    def invalidate(self, host: str, port: int = 443) -> None:
+        with self._lock:
+            self._cache.pop(((host or "").strip().lower().rstrip("."), port), None)
+            self._iface_cache = (0.0, [])
+
+    def status(self) -> dict:
+        now = time.time()
+        with self._lock:
+            routes = [
+                {"host": host, "port": port, "interface": route.get("iface", ""), "source": route["src"], "address": route["ip"], "dns": route.get("dns", "")}
+                for (host, port), (expires, route) in self._cache.items()
+                if route and expires > now
+            ]
+        return {"mode": "physical-bypass" if routes else "plain-or-pending", "routes": routes}
+
+
+class _PinnedSourceAdapter(HTTPAdapter):
+    """requests adapter that binds the local NIC and keeps TLS SNI/cert host."""
+
+    def __init__(self, source_ip: str, server_hostname: Optional[str] = None, **kwargs: Any):
+        self._source_ip = source_ip
+        self._server_hostname = server_hostname
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        pool_kwargs["source_address"] = (self._source_ip, 0)
+        if self._server_hostname:
+            pool_kwargs["server_hostname"] = self._server_hostname
+            pool_kwargs["assert_hostname"] = self._server_hostname
+        return super().init_poolmanager(connections, maxsize, block, **pool_kwargs)
+
+
+# ---------------------------------------------------------------------------
 # upstream client with round-robin failover
 # ---------------------------------------------------------------------------
 
@@ -660,6 +946,26 @@ class UpstreamClient:
         self._models_cache: Optional[tuple[int, bytes, str]] = None
         self._models_time = 0.0
         self._models_base = ""
+        self.direct = DirectRouteResolver()
+        try:
+            cfg = self.settings.all()
+            if not str(cfg.get("proxy") or "").strip():
+                parts = urlsplit(str(cfg["upstreamBase"]))
+                if parts.scheme == "https" and parts.hostname:
+                    threading.Thread(
+                        target=self._prewarm_direct,
+                        args=(parts.hostname, parts.port or 443),
+                        daemon=True,
+                        name="moongate-direct-prewarm",
+                    ).start()
+        except Exception:
+            pass
+
+    def _prewarm_direct(self, host: str, port: int) -> None:
+        try:
+            self.direct.resolve(host, port)
+        except Exception:
+            pass
 
     def invalidate_models(self) -> None:
         with self._models_lock:
@@ -680,27 +986,62 @@ class UpstreamClient:
     def _proxies(proxy: str) -> Optional[dict[str, str]]:
         return {"http": proxy, "https": proxy} if proxy else None
 
-    @staticmethod
-    def _route_plan(proxy: str, base: str) -> list[tuple[str, Optional[dict[str, str]], bool]]:
-        """Return ordered transport routes as (label, proxies, trust_env).
+    def _direct_request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        timeout: tuple[int, int],
+        stream: bool = False,
+        data: Optional[bytes] = None,
+    ) -> tuple[requests.Session, requests.Response, str, Optional[dict]]:
+        """Send one request without any proxy.
 
-        An explicitly configured proxy is always honoured. With no configured
-        proxy, prefer a fresh direct connection and keep the environment/system
-        proxy as a fallback; this avoids making every long-lived SSE stream
-        depend on a local desktop proxy that may restart or switch nodes.
+        Order: (1) physical-NIC bypass for TUN/fake-IP interception, (2) plain
+        trust_env=False direct. If the bypass path fails before a response is
+        received it is invalidated and the plain path is tried immediately.
         """
-        proxy = proxy.strip()
-        if proxy:
-            return [("configured-proxy", {"http": proxy, "https": proxy}, False)]
-        direct: tuple[str, Optional[dict[str, str]], bool] = ("direct", None, False)
-        try:
-            env_proxies = requests.utils.get_environ_proxies(base)
-            has_env_proxy = any(env_proxies.get(key) for key in ("http", "https", "all"))
-        except Exception:
-            has_env_proxy = False
-        if has_env_proxy:
-            return [direct, ("env-proxy", None, True)]
-        return [direct]
+        parts = urlsplit(url)
+        scheme = parts.scheme.lower()
+        host = parts.hostname or ""
+        port = parts.port or (443 if scheme == "https" else 80)
+        route: Optional[dict] = None
+        if scheme in ("http", "https") and host:
+            try:
+                route = self.direct.resolve(host, port)
+            except Exception:
+                route = None
+        plans: list[tuple[str, Optional[dict]]] = []
+        if route:
+            plans.append(("physical-direct", route))
+        plans.append(("plain-direct", None))
+        last_exc: Optional[Exception] = None
+        for label, chosen in plans:
+            session = requests.Session()
+            session.trust_env = False
+            target = url
+            send_headers = dict(headers)
+            try:
+                if chosen:
+                    session.mount(
+                        scheme + "://",
+                        _PinnedSourceAdapter(chosen["src"], host if scheme == "https" else None, pool_connections=1, pool_maxsize=1),
+                    )
+                    netloc = f"{chosen['ip']}:{parts.port}" if parts.port else chosen["ip"]
+                    target = urlunsplit((scheme, netloc, parts.path, parts.query, ""))
+                    send_headers["Host"] = parts.netloc
+                resp = session.request(
+                    method, target, data=data, headers=send_headers, stream=stream,
+                    timeout=timeout, proxies=None,
+                )
+                return session, resp, label, chosen
+            except requests.RequestException as exc:
+                session.close()
+                last_exc = exc
+                if chosen:
+                    self.direct.invalidate(host, port)
+        raise last_exc if last_exc is not None else requests.RequestException("没有可用的直连线路")
 
     def _open(
         self,
@@ -713,9 +1054,8 @@ class UpstreamClient:
     ) -> tuple[requests.Session, requests.Response, dict]:
         cfg = self.settings.all()
         base = str(cfg["upstreamBase"]).rstrip("/")
-        proxy = str(cfg.get("proxy") or "")
+        proxy = str(cfg.get("proxy") or "").strip()
         timeout = timeout or (int(cfg["connectTimeout"]), int(cfg["readTimeout"]))
-        routes = self._route_plan(proxy, base)
         attempted: set[str] = set()
         last_http: Optional[UpstreamHTTPError] = None
         last_exc: Optional[Exception] = None
@@ -727,33 +1067,45 @@ class UpstreamClient:
             attempted.add(acc["token_hash"])
             self.accounts.touch(acc["id"])
             resp: Optional[requests.Response] = None
-            # 上游/本机代理偶发 SSL EOF、RemoteDisconnected。这些错误发生在
-            # 收到任何响应头之前，不代表 token 失效。指数退避 + 抖动并在
-            # 直连与环境代理之间切换，且绝不因传输层抖动把账号打入冷却。
+            # 上游偶发 SSL EOF、RemoteDisconnected、连接重置。这些错误发生在
+            # 收到任何响应头之前，不代表 token 失效。指数退避 + 抖动重试；
+            # 直连模式下 _direct_request 会先尝试绑定物理网卡的真直连（绕过
+            # FlClash 等 TUN 接管），失败再回退普通直连；绝不因此冷却账号。
             for attempt in range(1, max_attempts + 1):
-                route_name, proxies, trust_env = routes[(attempt - 1) % len(routes)]
-                session = requests.Session()
-                session.trust_env = trust_env
+                route_name = "configured-proxy" if proxy else "direct"
+                session: Optional[requests.Session] = None
                 try:
-                    resp = session.request(
-                        method,
-                        base + path,
-                        data=body,
-                        headers=self._headers(acc["token"], stream),
-                        stream=stream,
-                        timeout=timeout,
-                        proxies=proxies,
-                    )
+                    if proxy:
+                        session = requests.Session()
+                        session.trust_env = False
+                        resp = session.request(
+                            method,
+                            base + path,
+                            data=body,
+                            headers=self._headers(acc["token"], stream),
+                            stream=stream,
+                            timeout=timeout,
+                            proxies={"http": proxy, "https": proxy},
+                        )
+                    else:
+                        session, resp, route_name, _route = self._direct_request(
+                            method,
+                            base + path,
+                            headers=self._headers(acc["token"], stream),
+                            data=body,
+                            stream=stream,
+                            timeout=timeout,
+                        )
                     break
                 except requests.RequestException as exc:
-                    session.close()
+                    if session is not None:
+                        session.close()
                     last_exc = exc
                     if attempt < max_attempts:
                         delay = min(4.0, 0.5 * (2 ** (attempt - 1))) + random.uniform(0.0, 0.25)
-                        next_name = routes[attempt % len(routes)][0]
                         LOG.warning(
-                            "账号 %s 网络错误（第 %d/%d 次，route=%s，%.2fs 后换用 %s 重试）: %s: %s",
-                            acc["name"], attempt, max_attempts, route_name, delay, next_name, type(exc).__name__, str(exc)[:200],
+                            "账号 %s 网络错误（第 %d/%d 次，route=%s，%.2fs 后重试）: %s: %s",
+                            acc["name"], attempt, max_attempts, route_name, delay, type(exc).__name__, str(exc)[:200],
                         )
                         time.sleep(delay)
                         continue
@@ -827,14 +1179,17 @@ class UpstreamClient:
         cfg = self.settings.all()
         parts = urlsplit(str(cfg["upstreamBase"]))
         url = f"{parts.scheme}://{parts.netloc}/v1/auth/me"
-        session = requests.Session()
+        proxy = str(cfg.get("proxy") or "").strip()
+        headers = {"Authorization": f"Bearer {token.strip()}", "User-Agent": "OpenSeek/0.2.76", "Accept": "application/json"}
+        timeout = (int(cfg["connectTimeout"]), 20)
+        session: Optional[requests.Session] = None
         try:
-            resp = session.get(
-                url,
-                headers={"Authorization": f"Bearer {token.strip()}", "User-Agent": "OpenSeek/0.2.76", "Accept": "application/json"},
-                proxies=self._proxies(str(cfg.get("proxy") or "")),
-                timeout=(int(cfg["connectTimeout"]), 20),
-            )
+            if proxy:
+                session = requests.Session()
+                session.trust_env = False
+                resp = session.get(url, headers=headers, proxies=self._proxies(proxy), timeout=timeout)
+            else:
+                session, resp, _label, _route = self._direct_request("GET", url, headers=headers, timeout=timeout)
             if resp.status_code != 200:
                 msg, _ = extract_error_info(resp.content)
                 raise ValueError(f"凭据校验失败（HTTP {resp.status_code}）: {msg[:180]}")
@@ -845,7 +1200,8 @@ class UpstreamClient:
         except requests.RequestException as exc:
             raise ValueError(f"连接上游校验凭据失败: {type(exc).__name__}: {str(exc)[:160]}") from exc
         finally:
-            session.close()
+            if session is not None:
+                session.close()
 
 
 # ---------------------------------------------------------------------------
@@ -962,7 +1318,7 @@ class AppContext:
         if "proxy" in body:
             value = str(body["proxy"] or "").strip()
             if value and not re.match(r"^(http|https|socks5h?|socks4a?)://", value, re.I):
-                raise ValueError("上游代理需要以 http://、https:// 或 socks5:// 开头；留空表示自动（优先直连，失败回退系统环境代理）")
+                raise ValueError("上游代理需要以 http://、https:// 或 socks5:// 开头；留空表示真直连（自动绑定物理网卡绕过 TUN/系统代理）")
             updates["proxy"] = value[:300]
         for key, lo, hi, label in [
             ("modelCacheTtl", 0, 86400, "模型缓存时间"),
@@ -1427,6 +1783,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 "accountsActive": sum(1 for a in accounts if a["status"] == "active"),
                 "accountsTotal": len(accounts), "authRequired": self.ctx.auth_required(),
                 "models": ["deepseek-flash", "deepseek-v4-pro"], "panel": self.ctx.base_url + "/panel/",
+                "direct": self.ctx.upstream.direct.status(),
             })
             return
         if path in {"/models", "/v1/models", "/v1/deepseek/models", "/deepseek/models"}:
@@ -1878,7 +2235,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=int(os.environ.get("MOONBIT365_PROXY_PORT", "18080")))
     parser.add_argument("--auth-file", default=os.environ.get("MOONBIT365_AUTH_FILE", DEFAULT_AUTH_FILE))
     parser.add_argument("--upstream", default=os.environ.get("MOONBIT365_UPSTREAM", DEFAULT_UPSTREAM))
-    parser.add_argument("--proxy", default=os.environ.get("MOONBIT365_UPSTREAM_PROXY", ""), help="访问上游用的 HTTP/SOCKS 代理，例如 http://127.0.0.1:7890；留空则跟随环境变量/系统代理")
+    parser.add_argument("--proxy", default=os.environ.get("MOONBIT365_UPSTREAM_PROXY", ""), help="访问上游用的 HTTP/SOCKS 代理，例如 http://127.0.0.1:7890；留空则真直连：自动绑定物理网卡绕过 TUN/系统/环境代理")
     parser.add_argument("--api-key", default=os.environ.get("MOONBIT365_PROXY_KEY", ""), help="给本地反代加一层固定 API key（也可在控制台生成多个密钥）")
     parser.add_argument("--data-dir", default=os.environ.get("MOONBIT365_DATA_DIR", str(APP_DIR / "data")), help="SQLite、配置等持久化数据目录")
     parser.add_argument("--panel-public", action="store_true", help="允许非本机访问控制台；默认仅本机回环可访问")

@@ -778,7 +778,7 @@ tr.clickable:focus-visible{outline:2px solid var(--accent-strong);outline-offset
             <h3>上游与网络</h3><p class="sub">修改前请确认上游地址仍是 MoonBit365 的 OpenAI 兼容入口。</p>
             <div class="settings-form">
               <div class="field"><label for="setUpstream">上游 API Base <span>以 /v1/deepseek 结尾</span></label><input class="input mono" id="setUpstream" type="url" required spellcheck="false" placeholder="https://moonbit365.com/v1/deepseek"><small>网关会向 <span class="mono">&lt;上游&gt;/chat/completions</span> 与 <span class="mono">&lt;上游&gt;/models</span> 发请求。凭据校验固定走同域名的 <span class="mono">/v1/auth/me</span>。</small></div>
-              <div class="field"><label for="setProxy">上游代理 <span>留空则自动：优先直连，失败回退系统环境代理</span></label><input class="input mono" id="setProxy" type="text" spellcheck="false" placeholder="http://127.0.0.1:7890"><small>支持 http://、https://、socks5://；填写后固定走该代理。本机 Clash 混合端口通常为 <span class="mono">http://127.0.0.1:7890</span>。</small></div>
+              <div class="field"><label for="setProxy">上游代理 <span>留空则真直连，自动绕过 TUN/系统代理</span></label><input class="input mono" id="setProxy" type="text" spellcheck="false" placeholder="留空 = 真直连"><small>支持 http://、https://、socks5://；留空时自动绑定物理网卡直连上游，即使 FlClash/Clash 开启 TUN 模式或设置了 HTTPS_PROXY，也不会经过代理核心；填写后才走指定代理。</small></div>
               <div class="form-row">
                 <div class="field"><label for="setCacheTtl">模型缓存 <span>秒</span></label><input class="input" id="setCacheTtl" type="number" min="0" max="86400"></div>
                 <div class="field"><label for="setConnect">连接超时 <span>秒</span></label><input class="input" id="setConnect" type="number" min="3" max="120"></div>
