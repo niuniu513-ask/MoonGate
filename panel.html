@@ -154,18 +154,44 @@ textarea.input{resize:vertical;min-height:76px;line-height:1.6}
   radial-gradient(420px 200px at 64% 110%,var(--violet-soft),transparent 70%),
   linear-gradient(135deg,var(--surface),var(--surface-2));min-height:160px}
 .hero::before{content:"";position:absolute;inset:0;background-image:radial-gradient(var(--border-strong) .8px,transparent .8px);background-size:18px 18px;opacity:.35;mask-image:linear-gradient(90deg,transparent 25%,#000);pointer-events:none}
-.hero-copy{position:relative;z-index:1;max-width:640px}
+.hero-copy{position:relative;z-index:1;flex:1 1 460px;min-width:0;max-width:640px}
 .hero h2{font-size:27px;line-height:1.28;margin:8px 0 8px;letter-spacing:-.03em;font-weight:740}
 .hero h2 em{font-style:normal;background:linear-gradient(100deg,var(--accent),var(--blue) 60%,var(--violet));-webkit-background-clip:text;background-clip:text;color:transparent}
 .hero p{margin:0;color:var(--muted);font-size:12.8px;max-width:560px}
 .hero-actions{display:flex;gap:9px;margin-top:17px;flex-wrap:wrap}
-.hero-orbit{position:relative;width:170px;height:150px;flex:none;margin-right:8px}
-.hero-orbit .orb{position:absolute;border-radius:50%;border:1px solid var(--border-strong);inset:12px}
-.hero-orbit .orb:nth-child(2){inset:31px;border-color:var(--accent-strong);opacity:.55;border-style:dashed;animation:orbit 18s linear infinite}
-.hero-orbit .orb:nth-child(3){inset:51px;background:radial-gradient(circle at 34% 30%,var(--accent),var(--violet) 88%);border:none;box-shadow:0 0 44px -6px var(--accent-glow)}
-.hero-orbit .sat{position:absolute;width:13px;height:13px;border-radius:50%;background:var(--blue);top:27px;right:28px;box-shadow:0 0 18px var(--blue)}
-.hero-orbit .sat2{position:absolute;width:7px;height:7px;border-radius:50%;background:var(--violet);bottom:25px;left:27px}
-@keyframes orbit{to{transform:rotate(360deg)}}
+.balance-card{position:relative;z-index:1;flex:0 1 336px;min-width:282px;max-width:340px;padding:17px 19px 15px;border-radius:20px;border:1px solid var(--border-strong);background:linear-gradient(150deg,var(--surface-3),var(--surface-2) 58%,var(--surface));box-shadow:var(--shadow-soft),inset 0 1px 0 rgba(255,255,255,.045);overflow:hidden;transition:border-color .2s,opacity .2s}
+.balance-card::before{content:"";position:absolute;width:190px;height:190px;right:-78px;top:-108px;border-radius:50%;background:radial-gradient(circle,var(--accent-glow),transparent 68%);pointer-events:none}
+.balance-card.is-stale{border-color:var(--amber)}
+.balance-card.is-error{border-color:var(--red)}
+.balance-top{display:flex;align-items:center;justify-content:space-between;gap:8px;position:relative;z-index:1}
+.balance-label{display:inline-flex;align-items:center;gap:7px;font-size:11.5px;font-weight:650;color:var(--muted);letter-spacing:.03em;white-space:nowrap}
+.balance-label .icon{width:16px;height:16px;color:var(--accent-strong)}
+.balance-tools{display:flex;align-items:center;gap:5px;flex:none}
+.balance-state{display:inline-flex;align-items:center;gap:5px;height:23px;padding:0 8px;border-radius:99px;font-size:10px;font-weight:650;white-space:nowrap;color:var(--accent-strong);background:var(--accent-soft)}
+.balance-state::before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor;flex:none}
+.balance-state.stale{color:var(--amber);background:var(--amber-soft)}
+.balance-state.error{color:var(--red);background:var(--red-soft)}
+.balance-state.busy{color:var(--blue);background:var(--blue-soft)}
+.balance-state.busy::before{animation:pulse 1s ease-in-out infinite}
+.balance-refresh{width:27px;height:27px;border:none;border-radius:8px;display:grid;place-items:center;background:transparent;color:var(--muted);transition:background .15s,color .15s}
+.balance-refresh:hover{background:var(--accent-soft);color:var(--accent-strong)}
+.balance-refresh .icon{width:14px;height:14px}
+.balance-refresh.spinning .icon{animation:spin .9s linear infinite}
+.balance-amount{display:flex;align-items:baseline;gap:4px;margin:6px 0 1px;position:relative;z-index:1;line-height:1.15}
+.balance-amount .cur{font-size:20px;font-weight:680;color:var(--muted);flex:none}
+.balance-amount .digits{font-size:40px;font-weight:760;letter-spacing:-.045em;font-variant-numeric:tabular-nums;color:var(--text);overflow-wrap:anywhere}
+.balance-amount .cents{font-size:22px;font-weight:690;letter-spacing:-.02em;color:var(--accent-strong);margin-left:1px}
+.balance-card.is-stale .balance-amount .digits,.balance-card.is-stale .balance-amount .cur{color:var(--muted)}
+.balance-card.is-stale .balance-amount .cents{color:var(--amber)}
+.balance-card.is-error .balance-amount .digits,.balance-card.is-loading .balance-amount .digits,.balance-card.is-empty .balance-amount .digits,.balance-card.is-empty .balance-amount .cur{color:var(--faint)}
+.balance-meta{font-size:10.8px;line-height:1.5;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;position:relative;z-index:1}
+.balance-card.is-stale .balance-meta,.balance-card.is-error .balance-meta{white-space:normal;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
+.balance-foot{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;margin-top:11px;padding-top:10px;border-top:1px solid var(--border);position:relative;z-index:1}
+.balance-foot div{min-width:0}
+.balance-foot span{display:block;font-size:10px;color:var(--faint);letter-spacing:.02em}
+.balance-foot b{display:block;font-size:13px;font-weight:680;margin-top:1px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text-2)}
+.balance-reset{font-size:10px;color:var(--faint);margin-top:8px;position:relative;z-index:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@keyframes pulse{0%,100%{opacity:.45}50%{opacity:1}}
 .overview-toolbar{display:flex;align-items:center;justify-content:space-between;gap:14px;margin:20px 2px 14px;flex-wrap:wrap}
 .updated{font-size:11.5px;color:var(--faint)}
 .kpi-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
@@ -463,9 +489,14 @@ tr.clickable:focus-visible{outline:2px solid var(--accent-strong);outline-offset
 /* ---------- responsive ---------- */
 @media (max-width:1180px){
   .kpi-grid{grid-template-columns:repeat(2,1fr)}
-  .hero-orbit{display:none}
+  .balance-card{flex-basis:300px;min-width:272px;padding:16px 17px 14px}
   .account-grid{grid-template-columns:minmax(0,1fr)}
   .pg-layout{grid-template-columns:minmax(0,1fr) 264px}
+}
+@media (max-width:820px){
+  .hero{flex-direction:column;align-items:stretch;gap:18px}
+  .hero-copy{flex:none;max-width:none}
+  .balance-card{flex:none;width:100%;max-width:none;min-width:0}
 }
 @media (max-width:960px){
   .sidebar{transform:translateX(-102%);box-shadow:var(--shadow)}
@@ -512,6 +543,8 @@ tr.clickable:focus-visible{outline:2px solid var(--accent-strong);outline-offset
   .kpi-grid{grid-template-columns:1fr}
   .model-cards{grid-template-columns:minmax(0,1fr)}
   .hero-actions .btn{flex:1}
+  .balance-card{padding:15px 16px 13px}
+  .balance-amount .digits{font-size:36px}
 }
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
@@ -551,6 +584,7 @@ tr.clickable:focus-visible{outline:2px solid var(--accent-strong);outline-offset
     <symbol id="i-clock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
     <symbol id="i-hash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18"/></symbol>
     <symbol id="i-terminal" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m4 17 6-6-6-6M12 19h8"/></symbol>
+    <symbol id="i-wallet" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 7V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-1"/><path d="M21 8h-9a3 3 0 0 0 0 6h9a1 1 0 0 0 1-1V9a1 1 0 0 0-1-1Z"/><circle cx="15.5" cy="11" r=".8" fill="currentColor" stroke="none"/></symbol>
   </defs>
 </svg>
 
@@ -604,7 +638,19 @@ tr.clickable:focus-visible{outline:2px solid var(--accent-strong);outline-offset
               <button class="btn btn-ghost" id="heroCopyBase"><svg class="icon"><use href="#i-copy"/></svg>复制 Base URL</button>
             </div>
           </div>
-          <div class="hero-orbit" aria-hidden="true"><div class="orb"></div><div class="orb"></div><div class="orb"></div><div class="sat"></div><div class="sat2"></div></div>
+          <div class="balance-card is-loading" id="balanceCard" aria-label="MoonBit365 可用余额">
+            <div class="balance-top">
+              <span class="balance-label"><svg class="icon"><use href="#i-wallet"/></svg>可用余额</span>
+              <div class="balance-tools"><span class="balance-state busy" id="balState">读取中</span><button class="balance-refresh" id="btnBalanceRefresh" aria-label="刷新余额" title="刷新余额"><svg class="icon"><use href="#i-refresh"/></svg></button></div>
+            </div>
+            <div class="balance-amount" id="balAmount" aria-live="polite"><span class="cur">¥</span><span class="digits">—</span></div>
+            <div class="balance-meta" id="balMeta">正在读取 MoonBit365 额度…</div>
+            <div class="balance-foot">
+              <div><span>本月已用</span><b id="balMonthUsed">—</b></div>
+              <div><span>累计已用</span><b id="balTotalUsed">—</b></div>
+            </div>
+            <div class="balance-reset hidden" id="balReset"></div>
+          </div>
         </div>
 
         <div class="overview-toolbar">
@@ -842,13 +888,13 @@ const PAGE_META = {
 };
 const RANGE_LABEL = { '1h':'近 1 小时','24h':'近 24 小时','7d':'近 7 天','30d':'近 30 天','all':'全部时间' };
 const state = {
-  view:'overview', range:'24h', overview:null,
+  view:'overview', range:'24h', overview:null, balance:null,
   accounts:[], requests:{items:[],total:0,limit:20,offset:0,range:'24h',status:'',model:'',q:''},
   keys:null, settings:null, models:null, modelsError:'',
   pgMessages:[], pgBusy:false, pgHistoryAnon:false,
   lastRequestIndex:new Map(),
 };
-let refreshTimer=null, searchTimer=null, toastSeq=0;
+let refreshTimer=null, searchTimer=null, toastSeq=0, balancePollTimer=null;
 
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtNum = n => Number(n||0).toLocaleString('zh-CN');
@@ -861,6 +907,13 @@ const fmtAgo = ts => { if(!ts) return '从未'; const diff=Date.now()-Number(ts)
 const fmtCountdown = sec => { sec=Math.max(0,Math.round(sec||0)); if(sec<60) return sec+' 秒'; if(sec<3600) return Math.floor(sec/60)+' 分 '+pad2(sec%60)+' 秒'; return Math.floor(sec/3600)+' 小时 '+Math.floor((sec%3600)/60)+' 分'; };
 const clamp = (v,a,b) => Math.max(a,Math.min(b,v));
 const safeJson = (s, fallback=null) => { try{return JSON.parse(s)}catch(e){return fallback} };
+const cnyParts = v => {
+  if(v===null || v===undefined || v==='') return null;
+  const n=Number(v); if(!Number.isFinite(n)) return null;
+  const fixed=Math.abs(n).toFixed(2).split('.');
+  return {major:(n<0?'-':'')+Number(fixed[0]).toLocaleString('zh-CN'), minor:fixed[1]};
+};
+const fmtCny = v => { const p=cnyParts(v); return p ? '¥'+p.major+'.'+p.minor : '—'; };
 
 function errText(data, status){
   if(!data) return '请求失败 (HTTP '+status+')';
@@ -966,7 +1019,7 @@ function go(view, updateHash=true){
 }
 async function loadView(view){
   try{
-    if(view==='overview') await loadOverview();
+    if(view==='overview') await Promise.all([loadOverview(), loadBalance(false)]);
     else if(view==='playground') await ensureModels();
     else if(view==='accounts') await loadAccounts();
     else if(view==='requests') await loadRequests();
@@ -980,6 +1033,78 @@ function setRefreshSpin(on){ $('#refreshBtn').classList.toggle('spinning',!!on);
 /* ============================================================
    overview & chart
    ============================================================ */
+function scheduleBalancePoll(){
+  if(balancePollTimer) return;
+  balancePollTimer=setTimeout(async()=>{
+    balancePollTimer=null;
+    if(state.view!=='overview' || document.hidden) return;
+    const d=await loadBalance(false);
+    if(d && d.refreshing) scheduleBalancePoll();
+  },1200);
+}
+async function loadBalance(force=false){
+  let d;
+  if(force){
+    const btn=$('#btnBalanceRefresh'), badge=$('#balState');
+    if(btn){ btn.disabled=true; btn.classList.add('spinning'); }
+    if(badge){ badge.className='balance-state busy'; badge.textContent='同步中…'; }
+  }
+  try{
+    d=await api('/panel/api/balance'+(force?'?refresh=1':''));
+    state.balance=d;
+  }catch(e){
+    d={ok:false,state:'error',available:false,stale:false,refreshing:false,error:{message:e.message}};
+    state.balance=d;
+  }
+  renderBalance(d);
+  if(d.refreshing) scheduleBalancePoll();
+  return d;
+}
+function renderBalance(d){
+  const card=$('#balanceCard'); if(!card || !d) return;
+  const amount=$('#balAmount'), meta=$('#balMeta'), badge=$('#balState'), btn=$('#btnBalanceRefresh');
+  const busy=!!d.refreshing;
+  const hasValue=d.availableCny!==null && d.availableCny!==undefined && d.availableCny!=='' && Number.isFinite(Number(d.availableCny));
+  let mode='error';
+  if((d.state==='loading' && !d.available) || (busy && !d.available && !d.checkedAt)) mode='loading';
+  else if(d.available && hasValue) mode=d.ok?'ready':'stale';
+  else if(d.available && d.ok) mode='empty';
+  else if(d.available) mode='stale';
+  card.classList.toggle('is-loading',mode==='loading');
+  card.classList.toggle('is-stale',mode==='stale');
+  card.classList.toggle('is-error',mode==='error');
+  card.classList.toggle('is-empty',mode==='empty');
+  badge.className='balance-state'+(busy?' busy':mode==='ready'?'':(mode==='error'?' error':(mode==='loading'?' busy':' stale')));
+  badge.textContent=busy?'同步中…':mode==='ready'?'已同步':mode==='stale'?'旧数据':mode==='empty'?'暂无数据':mode==='loading'?'读取中':'读取失败';
+  btn.classList.toggle('spinning',busy);
+  btn.disabled=busy;
+  const errorMsg=d.error && (d.error.message || d.error.code) ? String(d.error.message || d.error.code) : '';
+  const acc=d.account || {};
+  const who=acc.login ? '@'+acc.login : (acc.name || '');
+  if(mode==='loading'){
+    amount.innerHTML='<span class="cur">¥</span><span class="digits">—</span>';
+    amount.setAttribute('aria-label','正在读取余额');
+    meta.textContent='正在读取 MoonBit365 额度…';
+  } else if(mode==='error'){
+    amount.innerHTML='<span class="cur">¥</span><span class="digits">—</span>';
+    amount.setAttribute('aria-label','余额读取失败');
+    meta.textContent=errorMsg || '暂时没有取得余额数据';
+  } else {
+    const parts=hasValue?cnyParts(d.availableCny):null;
+    amount.innerHTML=parts?`<span class="cur">¥</span><span class="digits">${parts.major}</span><span class="cents">.${parts.minor}</span>`:'<span class="cur">¥</span><span class="digits">—</span>';
+    amount.setAttribute('aria-label',parts?('可用余额 '+fmtCny(d.availableCny)):'暂无可用余额数据');
+    if(mode==='stale') meta.textContent=`上次同步 ${fmtClock(d.fetchedAt)}${errorMsg?' · '+errorMsg:' · 数据为上次成功读取的结果'}`;
+    else if(parts) meta.textContent=`${who?who+' · ':''}${fmtClock(d.fetchedAt)} 同步`;
+    else meta.textContent=`${who?who+' · ':''}上游暂未返回可用余额`;
+  }
+  meta.title=meta.textContent;
+  const w=d.windows || {};
+  $('#balMonthUsed').textContent=hasValue||d.available?fmtCny(w.monthly && w.monthly.usedCny):'—';
+  $('#balTotalUsed').textContent=hasValue||d.available?fmtCny(w.total && w.total.usedCny):'—';
+  const reset=$('#balReset');
+  if(d.available && d.resetsAt){ reset.textContent='本周期重置 '+fmtDate(d.resetsAt); reset.classList.remove('hidden'); }
+  else { reset.textContent=''; reset.classList.add('hidden'); }
+}
 async function loadOverview(showSpin=false){
   if(showSpin) setRefreshSpin(true);
   try{
@@ -1468,7 +1593,8 @@ function bindStatic(){
   $('#menuBtn').onclick=()=>{ $('#sidebar').classList.add('open'); $('#navBackdrop').classList.add('open'); };
   $('#navBackdrop').onclick=closeSidebar;
   $('#themeToggle').onclick=()=>{ const t=document.documentElement.dataset.theme==='dark'?'light':'dark'; applyTheme(t); if(state.view==='models') renderModels(); };
-  $('#refreshBtn').onclick=async()=>{ try{ await loadView(state.view); if(state.view!=='overview') showToast('已刷新','info'); }catch(e){ showToast('刷新失败：'+e.message,'error'); } };
+  $('#refreshBtn').onclick=async()=>{ try{ if(state.view==='overview'){ await Promise.all([loadOverview(),loadBalance(true)]); } else { await loadView(state.view); showToast('已刷新','info'); } }catch(e){ showToast('刷新失败：'+e.message,'error'); } };
+  $('#btnBalanceRefresh').onclick=()=>loadBalance(true);
   $('#heroCopyBase').onclick=()=>copyText((state.overview?.service?.baseUrl||'http://127.0.0.1:18080')+'/v1','Base URL 已复制');
   // overview range
   $('#rangeTabs').addEventListener('click', e=>{ const b=e.target.closest('button[data-range]'); if(!b||b.dataset.range===state.range) return; state.range=b.dataset.range; $$('#rangeTabs button').forEach(x=>x.classList.toggle('active',x===b)); loadOverview(true).catch(err=>showToast('加载总览失败：'+err.message,'error')); });
@@ -1535,7 +1661,7 @@ async function boot(){
   await go(state.view,false);
   // after initial view, silently refresh side data
   setTimeout(async()=>{ try{ if(state.view==='overview'){ await loadOverview(); } }catch(e){} },0);
-  refreshTimer=setInterval(async()=>{ if(document.hidden) return; if(state.view==='overview' && !$('#modalRoot').classList.contains('open')){ try{ await loadOverview(); }catch(e){} } else if(state.view==='accounts' && !$('#modalRoot').classList.contains('open')){ try{ await loadAccounts(); }catch(e){} } },30000);
+  refreshTimer=setInterval(async()=>{ if(document.hidden) return; if(state.view==='overview' && !$('#modalRoot').classList.contains('open')){ loadOverview().catch(()=>{}); if(!balancePollTimer) loadBalance(true); } else if(state.view==='accounts' && !$('#modalRoot').classList.contains('open')){ try{ await loadAccounts(); }catch(e){} } },30000);
 }
 document.addEventListener('DOMContentLoaded', boot);
 </script>

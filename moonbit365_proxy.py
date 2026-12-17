@@ -38,7 +38,7 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 import requests
 from requests.adapters import HTTPAdapter
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 SERVICE_NAME = "moonbit365-openai-proxy"
 APP_DIR = Path(__file__).resolve().parent
 DEFAULT_AUTH_FILE = r"D:\MoonBit365\data\Local\SeekMoon\auth.json"
@@ -1051,6 +1051,7 @@ class UpstreamClient:
         *,
         stream: bool = False,
         timeout: Optional[tuple[int, int]] = None,
+        touch_account: bool = True,
     ) -> tuple[requests.Session, requests.Response, dict]:
         cfg = self.settings.all()
         base = str(cfg["upstreamBase"]).rstrip("/")
@@ -1065,7 +1066,9 @@ class UpstreamClient:
             if acc is None:
                 break
             attempted.add(acc["token_hash"])
-            self.accounts.touch(acc["id"])
+            # 只读观测（如余额）不应改变账号轮转顺序。
+            if touch_account:
+                self.accounts.touch(acc["id"])
             resp: Optional[requests.Response] = None
             # 上游偶发 SSL EOF、RemoteDisconnected、连接重置。这些错误发生在
             # 收到任何响应头之前，不代表 token 失效。指数退避 + 抖动重试；
@@ -1204,6 +1207,200 @@ class UpstreamClient:
                 session.close()
 
 
+class BalanceService:
+    """Read MoonBit365's real quota/credit status with a short-lived cache.
+
+    This is strictly observability: it never writes requests/logs, never changes
+    the account rotation, and never exposes a token. A refresh runs on a
+    daemon thread so a slow upstream cannot block the rest of the console.
+    """
+
+    TTL = 30.0
+    ERROR_TTL = 8.0
+
+    def __init__(self, upstream: UpstreamClient):
+        self.upstream = upstream
+        self._lock = threading.Lock()
+        self._data: Optional[dict] = None
+        self._ok = False
+        self._error: Optional[dict] = None
+        self._last_attempt = 0.0
+        self._last_success = 0.0
+        self._inflight = False
+        self._generation = 0
+        self._event: Optional[threading.Event] = None
+
+    @staticmethod
+    def _price(value: Any) -> Optional[float]:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return round(number, 8) if math.isfinite(number) else None
+
+    @staticmethod
+    def _stamp(value: Any) -> Optional[int]:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            return None
+        return number if number > 0 else None
+
+    @classmethod
+    def _normalize(cls, raw: dict) -> dict:
+        def window(name: str, reset: str = "") -> dict:
+            out: dict[str, Any] = {
+                "usedCny": cls._price(raw.get(f"{name}_used_cny")),
+                "limitCny": cls._price(raw.get(f"{name}_limit_cny")),
+            }
+            if reset:
+                out["resetsAt"] = cls._stamp(raw.get(reset))
+            return out
+
+        return {
+            "currency": "CNY",
+            "enabled": raw.get("enabled") is True,
+            "creditsEnabled": raw.get("credits_enabled") is True,
+            "configured": raw.get("configured") is True,
+            "availableCny": cls._price(raw.get("available_credits_cny")),
+            "windows": {
+                "fiveHour": window("five_hour"),
+                "weekly": window("weekly", "weekly_resets_at"),
+                "monthly": window("monthly", "resets_at"),
+                "total": window("total"),
+            },
+            "resetsAt": cls._stamp(raw.get("resets_at")),
+            "nextExpiresAt": cls._stamp(raw.get("next_expires_at")),
+        }
+
+    def invalidate(self) -> None:
+        """Drop cached data after upstream settings change."""
+        with self._lock:
+            self._generation += 1
+            self._data = None
+            self._error = None
+            self._ok = False
+            self._last_attempt = 0.0
+            self._last_success = 0.0
+            self._inflight = False
+            self._event = None
+
+    def _start_locked(self) -> threading.Event:
+        self._inflight = True
+        event = threading.Event()
+        self._event = event
+        generation = self._generation
+        threading.Thread(
+            target=self._refresh, args=(generation, event),
+            daemon=True, name="moongate-balance",
+        ).start()
+        return event
+
+    def _refresh(self, generation: int, event: threading.Event) -> None:
+        data: Optional[dict] = None
+        account: Optional[dict] = None
+        error: Optional[dict] = None
+        try:
+            session, resp, acc = self.upstream._open(
+                "GET", "/status", timeout=(5, 20), touch_account=False,
+            )
+            try:
+                code = resp.status_code
+                raw = resp.content
+                ctype = resp.headers.get("Content-Type", "")
+                if code != 200:
+                    msg, err_code = extract_error_info(raw)
+                    raise UpstreamHTTPError(code, raw, ctype, acc, msg, err_code)
+                try:
+                    payload = resp.json()
+                except ValueError as exc:
+                    raise UpstreamError("上游余额响应不是有效的 JSON", 502, "invalid_balance_response") from exc
+                if not isinstance(payload, dict):
+                    raise UpstreamError("上游余额响应格式异常", 502, "invalid_balance_response")
+                data = self._normalize(payload)
+                account = {
+                    "id": acc.get("id"), "name": acc.get("name") or "",
+                    "login": acc.get("login") or "", "source": acc.get("source") or "",
+                    "avatarUrl": acc.get("avatar_url") or "",
+                }
+            finally:
+                resp.close()
+                session.close()
+        except UpstreamHTTPError as exc:
+            detail = f"HTTP {exc.status}: {exc.message[:240]}" if exc.message else f"HTTP {exc.status}"
+            error = {"code": exc.code, "message": detail}
+            LOG.warning("读取余额失败: %s", detail)
+        except UpstreamError as exc:
+            error = {"code": exc.code, "message": str(exc)[:300]}
+            LOG.warning("读取余额失败: %s", str(exc)[:260])
+        except Exception as exc:
+            error = {"code": "balance_internal_error", "message": f"读取余额异常: {type(exc).__name__}: {str(exc)[:200]}"}
+            LOG.exception("读取余额时发生异常")
+        finished = time.time()
+        with self._lock:
+            if generation == self._generation:
+                self._inflight = False
+                self._last_attempt = finished
+                if data is not None:
+                    self._data = {**data, "account": account}
+                    self._ok = True
+                    self._last_success = finished
+                    self._error = None
+                    available = data.get("availableCny")
+                    LOG.info("余额已刷新: 可用 %s 元，账号 %s", f"{available:.2f}" if isinstance(available, (int, float)) else "—", account.get("name") if account else "")
+                else:
+                    self._ok = False
+                    self._error = error or {"code": "balance_unavailable", "message": "暂时没有取得余额数据"}
+                if self._event is event:
+                    self._event = None
+        # 即使这一轮结果因配置变更被丢弃，也要唤醒等待旧 event 的调用方。
+        event.set()
+
+    def get(self, *, force: bool = False, wait: float = 0.0) -> dict:
+        with self._lock:
+            now = time.time()
+            age = now - self._last_attempt if self._last_attempt else float("inf")
+            ttl = self.TTL if self._ok else self.ERROR_TTL
+            if not self._inflight and (force or age >= ttl):
+                event = self._start_locked()
+            else:
+                event = self._event if self._inflight else None
+        if wait > 0 and event is not None:
+            event.wait(wait)
+        return self.snapshot()
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            data = dict(self._data) if self._data is not None else None
+            if data is not None and isinstance(data.get("windows"), dict):
+                data["windows"] = {k: dict(v) for k, v in data["windows"].items()}
+            ok = bool(self._ok and data is not None)
+            if ok:
+                state = "ready"
+            elif data is not None:
+                state = "stale"
+            elif self._inflight and not self._last_attempt:
+                state = "loading"
+            else:
+                state = "error"
+            return {
+                "ok": ok,
+                "state": state,
+                "available": data is not None,
+                "stale": bool(data is not None and not ok),
+                "refreshing": bool(self._inflight),
+                "fetchedAt": int(self._last_success * 1000) if self._last_success else None,
+                "checkedAt": int(self._last_attempt * 1000) if self._last_attempt else None,
+                "ttlSeconds": int(self.TTL),
+                **(data or {}),
+                "error": dict(self._error) if self._error else None,
+            }
+
+
 # ---------------------------------------------------------------------------
 # application context: persistence, analytics, panel operations
 # ---------------------------------------------------------------------------
@@ -1226,6 +1423,8 @@ class AppContext:
         self.accounts = AccountManager(self.db, args.auth_file)
         self.accounts.sync_desktop()
         self.upstream = UpstreamClient(self.db, self.settings, self.accounts)
+        self.balance = BalanceService(self.upstream)
+        self.balance.get(wait=0.0)
 
     # ---------- auth ----------
     @property
@@ -1336,6 +1535,9 @@ class AppContext:
         if updates:
             self.settings.save(updates)
             self.upstream.invalidate_models()
+            if "upstreamBase" in updates or "proxy" in updates:
+                self.balance.invalidate()
+                self.balance.get(wait=0.0)
         return self.panel_settings()
 
     # ---------- request logging ----------
@@ -1821,6 +2023,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if path == "/panel/api/overview":
             self._send_json(200, ctx.overview(q("range", "24h")))
             return
+        if path == "/panel/api/balance":
+            force = q("refresh") == "1"
+            self._send_json(200, ctx.balance.get(force=force, wait=25.0 if force else 1.2))
+            return
         if path == "/panel/api/accounts":
             items = ctx.accounts.list_accounts()
             self._send_json(200, {"items": items, "total": len(items)})
@@ -1876,6 +2082,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         ctx = self.ctx
         if path == "/panel/api/accounts/sync":
             ctx.accounts.sync_desktop(force=True)
+            ctx.balance.get(force=True, wait=0.0)
             items = ctx.accounts.list_accounts()
             self._send_json(200, {"ok": True, "items": items, "total": len(items)})
             return
@@ -1892,6 +2099,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 row = ctx.accounts.add_manual(name, token, str(info.get("login") or ""), str(info.get("user_id") or ""), str(info.get("avatar_url") or ""))
             except ValueError as exc:
                 raise InputError(409, str(exc))
+            ctx.balance.get(force=True, wait=0.0)
             self._send_json(200, {"ok": True, "account": ctx.accounts.serialize_account(row)})
             return
         if path == "/panel/api/accounts/toggle":
